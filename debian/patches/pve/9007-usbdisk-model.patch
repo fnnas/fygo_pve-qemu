@@ -1,0 +1,152 @@
+Description: Allow a model override for virtual USB storage
+Forwarded: no
+X-QEMU-Base-Commit: cd954ffa80c509a99b9dc09fb47be924bf7c562c
+X-QEMU-Commit: 4627322c70b8acd891abdfee6eee89bcac3992fd
+
+diff --git a/hw/scsi/scsi-bus.c b/hw/scsi/scsi-bus.c
+index dccb2f25b2..34cac38529 100644
+--- a/hw/scsi/scsi-bus.c
++++ b/hw/scsi/scsi-bus.c
+@@ -426,7 +426,8 @@ static void scsi_qdev_unrealize(DeviceState *qdev)
+ /* handle legacy '-drive if=scsi,...' cmd line args */
+ SCSIDevice *scsi_bus_legacy_add_drive(SCSIBus *bus, BlockBackend *blk,
+                                       int unit, bool removable, BlockConf *conf,
+-                                      const char *serial, Error **errp)
++                                      const char *serial, const char *product,
++                                      Error **errp)
+ {
+     const char *driver;
+     char *name;
+@@ -468,6 +469,9 @@ SCSIDevice *scsi_bus_legacy_add_drive(SCSIBus *bus, BlockBackend *blk,
+     if (serial && object_property_find(OBJECT(dev), "serial")) {
+         qdev_prop_set_string(dev, "serial", serial);
+     }
++    if (product && object_property_find(OBJECT(dev), "product")) {
++        qdev_prop_set_string(dev, "product", product);
++    }
+     if (!qdev_prop_set_drive_err(dev, "drive", blk, errp)) {
+         object_unparent(OBJECT(dev));
+         return NULL;
+@@ -495,7 +499,7 @@ void scsi_bus_legacy_handle_cmdline(SCSIBus *bus)
+         }
+         qemu_opts_loc_restore(dinfo->opts);
+         scsi_bus_legacy_add_drive(bus, blk_by_legacy_dinfo(dinfo),
+-                                  unit, false, &conf, NULL, &error_fatal);
++                                  unit, false, &conf, NULL, NULL, &error_fatal);
+     }
+     loc_pop(&loc);
+ }
+diff --git a/hw/usb/dev-storage-classic.c b/hw/usb/dev-storage-classic.c
+index 977151c4a0..90d1f4e766 100644
+--- a/hw/usb/dev-storage-classic.c
++++ b/hw/usb/dev-storage-classic.c
+@@ -38,6 +38,18 @@ static void usb_msd_storage_realize(USBDevice *dev, Error **errp)
+         return;
+     }
+ 
++    if (s->model) {
++        const char *c;
++
++        for (c = s->model; g_ascii_isprint(*c); c++) {
++            /* Find the first non-printable byte or the terminator. */
++        }
++        if (*c || c == s->model || c - s->model > 16) {
++            error_setg(errp, "model must be 1 to 16 printable ASCII characters");
++            return;
++        }
++    }
++
+     /*
+      * Hack alert: this pretends to be a block device, but it's really
+      * a SCSI bus that can serve only a single device, which it
+@@ -58,11 +70,17 @@ static void usb_msd_storage_realize(USBDevice *dev, Error **errp)
+     scsi_bus_init(&s->bus, sizeof(s->bus), DEVICE(dev),
+                  &usb_msd_scsi_info_storage);
+     scsi_dev = scsi_bus_legacy_add_drive(&s->bus, blk, 0, !!s->removable,
+-                                         &s->conf, dev->serial, errp);
++                                         &s->conf, dev->serial, s->model,
++                                         errp);
+     blk_unref(blk);
+     if (!scsi_dev) {
+         return;
+     }
++    if (s->model) {
++        const USBDesc *desc = usb_device_get_usb_desc(dev);
++
++        usb_desc_set_string(dev, desc->id.iProduct, s->model);
++    }
+     usb_msd_handle_reset(dev);
+     s->scsi_dev = scsi_dev;
+ }
+@@ -71,6 +89,7 @@ static const Property msd_properties[] = {
+     DEFINE_BLOCK_PROPERTIES(MSDState, conf),
+     DEFINE_BLOCK_ERROR_PROPERTIES(MSDState, conf),
+     DEFINE_PROP_BOOL("removable", MSDState, removable, false),
++    DEFINE_PROP_STRING("model", MSDState, model),
+     DEFINE_PROP_BOOL("commandlog", MSDState, commandlog, false),
+ };
+ 
+diff --git a/include/hw/scsi/scsi.h b/include/hw/scsi/scsi.h
+index a3e246dbd9..745917f202 100644
+--- a/include/hw/scsi/scsi.h
++++ b/include/hw/scsi/scsi.h
+@@ -210,7 +210,8 @@ static inline SCSIBus *scsi_bus_from_device(SCSIDevice *d)
+ 
+ SCSIDevice *scsi_bus_legacy_add_drive(SCSIBus *bus, BlockBackend *blk,
+                                       int unit, bool removable, BlockConf *conf,
+-                                      const char *serial, Error **errp);
++                                      const char *serial, const char *product,
++                                      Error **errp);
+ void scsi_bus_set_ua(SCSIBus *bus, SCSISense sense);
+ void scsi_bus_legacy_handle_cmdline(SCSIBus *bus);
+ 
+diff --git a/include/hw/usb/msd.h b/include/hw/usb/msd.h
+index 125d2c218f..d13715fb67 100644
+--- a/include/hw/usb/msd.h
++++ b/include/hw/usb/msd.h
+@@ -38,6 +38,7 @@ struct MSDState {
+     /* usb-storage only */
+     BlockConf conf;
+     bool removable;
++    char *model;
+     bool commandlog;
+     SCSIDevice *scsi_dev;
+     bool needs_reset;
+diff --git a/tests/qtest/usb-hcd-uhci-test.c b/tests/qtest/usb-hcd-uhci-test.c
+index 4446555f08..7f15baeb2e 100644
+--- a/tests/qtest/usb-hcd-uhci-test.c
++++ b/tests/qtest/usb-hcd-uhci-test.c
+@@ -51,12 +51,25 @@ static void test_usb_storage_hotplug(void)
+     qtest_qmp_device_del(qts, "usbdev0");
+ }
+ 
++static void test_usb_storage_model(void)
++{
++    QTestState *qts = global_qtest;
++    g_autofree char *qtree = NULL;
++
++    qtest_qmp_device_add(qts, "usb-storage", "usbdev1",
++                        "{'drive': 'drive-model', 'model': 'Test USB Disk'}");
++    qtree = qtest_hmp(qts, "info qtree");
++    g_assert_nonnull(strstr(qtree, "product = \"Test USB Disk\""));
++    qtest_qmp_device_del(qts, "usbdev1");
++}
++
+ int main(int argc, char **argv)
+ {
+     const char *arch = qtest_get_arch();
+     const char *cmd = "-device piix3-usb-uhci,id=uhci,addr=1d.0"
+                       " -drive id=drive0,if=none,file=null-co://,"
+                       "file.read-zeroes=on,format=raw"
++                      " -blockdev driver=null-co,node-name=drive-model"
+                       " -device usb-tablet,bus=uhci.0,port=1";
+     int ret;
+ 
+@@ -71,6 +84,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/uhci/pci/hotplug", test_uhci_hotplug);
+     if (qtest_has_device("usb-storage")) {
+         qtest_add_func("/uhci/pci/hotplug/usb-storage", test_usb_storage_hotplug);
++        qtest_add_func("/uhci/pci/hotplug/usb-storage-model", test_usb_storage_model);
+     }
+ 
+     if (strcmp(arch, "i386") == 0 || strcmp(arch, "x86_64") == 0) {
