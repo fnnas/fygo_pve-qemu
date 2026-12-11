@@ -89,3 +89,4 @@ pve/9005-sd-card-cid-and-boot-order.patch
 pve/9006-usb4-dock-nvme-hotplug.patch
 pve/9007-usbdisk-model.patch
 pve/9009-usb4-test-build.patch
+pve/9010-acpi-battery.patch
