@@ -1,0 +1,1145 @@
+Description: Monitor board devices and speaker activity and speaker activity and support variable-width PCIe AHCI
+Origin: vendor, QEMU v11.0.3_hw/fygo-board
+X-QEMU-Base-Commit: 8ea50fe0d502b398bf163ed8b7f3c61b0e8d6473
+X-QEMU-Commit: 3194c740de00c33850d11bd7cfe0d6a6a940ce77
+Forwarded: not-needed
+
+diff --git a/hw/acpi/core.c b/hw/acpi/core.c
+index d281562da4..5e5620f13d 100644
+--- a/hw/acpi/core.c
++++ b/hw/acpi/core.c
+@@ -21,6 +21,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/core/irq.h"
++#include "hw/core/hardware-events.h"
+ #include "hw/acpi/acpi.h"
+ #include "hw/acpi/acpi_dev_interface.h"
+ #include "hw/nvram/fw_cfg.h"
+@@ -454,10 +455,12 @@ static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
+     ACPIREGS *ar = opaque;
+     switch (addr) {
+     case 0:
++        hardware_sample("pm1", "pm1-sts", 0, ar->pm1.evt.sts, val, "guest");
+         acpi_pm1_evt_write_sts(ar, val);
+         ar->pm1.evt.update_sci(ar);
+         break;
+     case 2:
++        hardware_sample("pm1", "pm1-en", 2, ar->pm1.evt.en, val, "guest");
+         acpi_pm1_evt_write_en(ar, val);
+         ar->pm1.evt.update_sci(ar);
+         break;
+diff --git a/hw/audio/pcspk.c b/hw/audio/pcspk.c
+index 6b826507ce..8a74d0514f 100644
+--- a/hw/audio/pcspk.c
++++ b/hw/audio/pcspk.c
+@@ -23,6 +23,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qapi/visitor.h"
++#include "qobject/qdict.h"
++#include "hw/core/hardware-events.h"
+ #include "hw/isa/isa.h"
+ #include "hw/audio/model.h"
+ #include "qemu/audio.h"
+@@ -56,6 +59,11 @@ struct PCSpkState {
+     unsigned int samples;
+     unsigned int play_pos;
+     uint8_t data_on;
++    int64_t started_ms;
++    uint32_t active_hz;
++    uint32_t last_hz;
++    int64_t last_ms;
++    uint64_t completed;
+     uint8_t dummy_refresh_clock;
+ };
+ 
+@@ -150,16 +158,74 @@ static uint64_t pcspk_io_read(void *opaque, hwaddr addr,
+     return val;
+ }
+ 
++static uint32_t speaker_hz(PCSpkState *s)
++{
++    PITChannelInfo ch;
++
++    if (!s->pit || !s->data_on) {
++        return 0;
++    }
++    pit_get_channel_info(s->pit, 2, &ch);
++    return ch.gate && ch.initial_count ? PIT_FREQ / ch.initial_count : 0;
++}
++
++static void speaker_get(Object *obj, Visitor *v, const char *name,
++                        void *opaque, Error **errp)
++{
++    uint32_t hz = speaker_hz(PC_SPEAKER(obj));
++
++    visit_type_uint32(v, name, &hz, errp);
++}
++
++static void speaker_status(Object *obj, Visitor *v, const char *name,
++                           void *opaque, Error **errp)
++{
++    PCSpkState *s = PC_SPEAKER(obj);
++    QDict *state = qdict_new();
++    QObject *result = QOBJECT(state);
++
++    qdict_put_int(state, "value", speaker_hz(s));
++    qdict_put_int(state, "completed", s->completed);
++    if (s->completed) {
++        qdict_put_int(state, "last-hz", s->last_hz);
++        qdict_put_int(state, "last-ms", s->last_ms);
++    }
++    visit_type_any(v, name, &result, errp);
++    qobject_unref(result);
++}
++
+ static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+ {
+     PCSpkState *s = opaque;
+     const int gate = val & 1;
+ 
++    /* The guest may have reprogrammed PIT channel 2 before this write. */
++    uint32_t old = s->active_hz;
++
+     trace_pcspk_io_write(s->iobase, val);
+ 
+     s->data_on = (val >> 1) & 1;
+     pit_set_gate(s->pit, 2, gate);
++    if (hardware_events_active()) {
++        uint32_t hz = speaker_hz(s);
++        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++
++        if (!old && hz) {
++            s->started_ms = now;
++        }
++        if (old != hz) {
++            s->active_hz = hz;
++            hardware_sample("speaker", "beep", 0, old, hz, "guest");
++        }
++        if (old && !hz) {
++            s->completed++;
++            s->last_hz = old;
++            s->last_ms = MAX(0, now - s->started_ms);
++            hardware_sample("speaker", "duration-ms", 0, 0,
++                            s->last_ms, "guest");
++        }
++    }
+     if (s->voice) {
+         if (gate) /* restart */
+             s->play_pos = 0;
+@@ -180,6 +246,10 @@ static void pcspk_initfn(Object *obj)
+ {
+     PCSpkState *s = PC_SPEAKER(obj);
+ 
++    object_property_add(obj, "frequency", "uint32", speaker_get,
++                        NULL, NULL, NULL);
++    object_property_add(obj, "speaker-status", "any", speaker_status,
++                        NULL, NULL, NULL);
+     memory_region_init_io(&s->ioport, OBJECT(s), &pcspk_io_ops, s, "pcspk", 1);
+ }
+ 
+diff --git a/hw/core/hardware-events.c b/hw/core/hardware-events.c
+new file mode 100644
+index 0000000000..95c3879943
+--- /dev/null
++++ b/hw/core/hardware-events.c
+@@ -0,0 +1,91 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/util.h"
++#include "qapi/qapi-commands-misc.h"
++#include "qemu/timer.h"
++#include "system/reset.h"
++#include "hw/core/hardware-events.h"
++
++/*
++ * All writers run under the BQL. The history belongs to this process,
++ * not the guest's migration or reset state.
++ */
++#define HISTORY_SIZE 4096
++static HardwareSample *samples;
++static uint64_t sequence;
++
++bool hardware_events_active(void)
++{
++    return samples != NULL;
++}
++
++void hardware_sample(const char *id, const char *kind, uint32_t index,
++                     int64_t previous, int64_t value, const char *source)
++{
++    HardwareSample *s;
++
++    if (!samples || !id) {
++        return;
++    }
++    s = &samples[sequence % HISTORY_SIZE];
++    g_free(s->device);
++    g_free(s->kind);
++    g_free(s->source);
++    s->seq = ++sequence;
++    s->time = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++    s->device = g_strdup(id);
++    s->kind = g_strdup(kind);
++    s->index = index;
++    s->previous = previous;
++    s->value = value;
++    s->source = g_strdup(source);
++}
++
++static void record_reset(void *opaque)
++{
++    hardware_sample("machine", "reset", 0, 0, 0, "system");
++}
++
++void hardware_events_enable(void)
++{
++    if (!samples) {
++        samples = g_new0(HardwareSample, HISTORY_SIZE);
++        qemu_register_reset(record_reset, NULL);
++    }
++}
++
++HardwarePage *qmp_query_hardware_events(uint64_t after, uint32_t limit,
++                                        const char *device, const char *kind,
++                                        Error **errp)
++{
++    HardwarePage *page;
++    HardwareSampleList **tail;
++
++    if (!limit || limit > 500) {
++        error_setg(errp, "Event limit must be between 1 and 500");
++        return NULL;
++    }
++    page = g_new0(HardwarePage, 1);
++    page->oldest = sequence >= HISTORY_SIZE ? sequence - HISTORY_SIZE + 1 : 1;
++    page->latest = sequence;
++    page->cursor = MAX(page->oldest - 1, MIN(sequence, after));
++    tail = &page->items;
++    while (page->cursor < sequence && limit) {
++        HardwareSample *s = &samples[page->cursor++ % HISTORY_SIZE];
++        HardwareSample *copy;
++
++        if ((device && strcmp(device, s->device)) ||
++            (kind && strcmp(kind, s->kind))) {
++            continue;
++        }
++        copy = g_new(HardwareSample, 1);
++        *copy = *s;
++        copy->device = g_strdup(s->device);
++        copy->kind = g_strdup(s->kind);
++        copy->source = g_strdup(s->source);
++        QAPI_LIST_APPEND(tail, copy);
++        limit--;
++    }
++    return page;
++}
+diff --git a/hw/core/meson.build b/hw/core/meson.build
+index 8a96567de8..e2dcf24a97 100644
+--- a/hw/core/meson.build
++++ b/hw/core/meson.build
+@@ -50,3 +50,5 @@ user_ss.add(files(
+   'cpu-user.c',
+   'qdev-user.c',
+ ))
++
++system_ss.add(files('hardware-events.c'))
+diff --git a/hw/gpio/gpio.c b/hw/gpio/gpio.c
+index fa137fd105..c2c729ef1b 100644
+--- a/hw/gpio/gpio.c
++++ b/hw/gpio/gpio.c
+@@ -5,12 +5,14 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/core/hardware-events.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/vmstate-if.h"
+ #include "migration/vmstate.h"
+ #include "monitor/hmp.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "qapi/qapi-commands-misc.h"
+ #include "qobject/qdict.h"
+ #include "qemu/cutils.h"
+@@ -32,6 +34,7 @@ struct GPIOState {
+     uint32_t write_mask;
+     uint32_t default_value;
+     uint32_t value;
++    int64_t changed_ms;
+ };
+ 
+ static uint32_t gpio_width_mask(const GPIOState *s)
+@@ -41,6 +44,9 @@ static uint32_t gpio_width_mask(const GPIOState *s)
+ 
+ static void gpio_set_value(GPIOState *s, uint32_t value)
+ {
++    if ((s->value ^ value) & s->gpio_mask) {
++        s->changed_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++    }
+     s->value = (s->value & ~s->gpio_mask) | (value & s->gpio_mask);
+ }
+ 
+@@ -68,7 +74,12 @@ static void gpio_write(void *opaque, hwaddr addr, uint64_t data,
+     uint64_t access_mask = ((UINT64_C(1) << (size * 8)) - 1) << shift;
+     uint32_t mask = (uint32_t)access_mask & s->write_mask;
+ 
+-    s->value = (s->value & ~mask) | ((data << shift) & mask);
++    if (mask) {
++        uint32_t old = s->value;
++
++        s->value = (s->value & ~mask) | ((data << shift) & mask);
++        hardware_sample(DEVICE(s)->id, "register", 0, old, s->value, "guest");
++    }
+ }
+ 
+ static const MemoryRegionOps gpio_ops = {
+@@ -92,7 +103,10 @@ static void gpio_timer_expired(void *opaque)
+ {
+     GPIOState *s = opaque;
+ 
++    uint32_t old = s->value;
++
+     gpio_set_value(s, s->default_value);
++    hardware_sample(DEVICE(s)->id, "gpio", 0, old, s->value, "timer");
+ }
+ 
+ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
+@@ -102,6 +116,7 @@ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
+         machine_get_container("peripheral"), id);
+     GPIOState *s;
+     int64_t deadline = 0;
++    uint32_t old;
+ 
+     if (!obj || !object_dynamic_cast(obj, TYPE_GPIO) ||
+         !DEVICE(obj)->realized) {
+@@ -109,6 +124,10 @@ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
+         return;
+     }
+     s = GPIO(obj);
++    if (!s->gpio_mask) {
++        error_setg(errp, "Register is guest output only");
++        return;
++    }
+     if (value & ~gpio_width_mask(s)) {
+         error_setg(errp, "Value does not fit in the %u-byte GPIO register",
+                    s->size);
+@@ -127,7 +146,9 @@ void qmp_gpio(const char *id, uint32_t value, bool has_duration,
+     }
+ 
+     timer_del(&s->timer);
++    old = s->value;
+     gpio_set_value(s, value);
++    hardware_sample(DEVICE(s)->id, "gpio", 0, old, s->value, "external");
+     if (has_duration) {
+         timer_mod(&s->timer, deadline);
+     }
+@@ -159,8 +180,18 @@ static void gpio_reset_hold(Object *obj, ResetType type)
+ {
+     GPIOState *s = GPIO(obj);
+ 
+-    timer_del(&s->timer);
+-    s->value = s->default_value;
++    /* Keep the external level and pending pulse across a warm reset. */
++    s->value = (s->value & s->gpio_mask) | (s->default_value & ~s->gpio_mask);
++}
++
++static void gpio_age(Object *obj, Visitor *v, const char *name,
++                     void *opaque, Error **errp)
++{
++    int64_t elapsed = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) -
++                      GPIO(obj)->changed_ms;
++
++    elapsed = MAX(0, elapsed);
++    visit_type_int64(v, name, &elapsed, errp);
+ }
+ 
+ static void gpio_realize(DeviceState *dev, Error **errp)
+@@ -191,8 +222,8 @@ static void gpio_realize(DeviceState *dev, Error **errp)
+     if (s->gpio_mask == UINT32_MAX) {
+         s->gpio_mask = width_mask;
+     }
+-    if (!s->gpio_mask) {
+-        error_setg(errp, "gpio-mask must not be zero");
++    if (!s->gpio_mask && !s->write_mask) {
++        error_setg(errp, "Register requires input or writable bits");
+         return;
+     }
+     if ((s->gpio_mask | s->write_mask | s->default_value) & ~width_mask) {
+@@ -215,6 +246,10 @@ static void gpio_realize(DeviceState *dev, Error **errp)
+                           TYPE_GPIO, s->size);
+     memory_region_add_subregion(get_system_memory(), s->addr, &s->mmio);
+     /* 无总线设备不在系统总线的复位树中。 */
++    object_property_add(OBJECT(s), "level-ms", "int", gpio_age,
++                        NULL, NULL, NULL);
++    object_property_add_uint32_ptr(OBJECT(s), "current-value", &s->value,
++                                   OBJ_PROP_FLAG_READ);
+     qemu_register_resettable(OBJECT(s));
+ }
+ 
+diff --git a/hw/i386/fygo-board.c b/hw/i386/fygo-board.c
+index 7cd11866c5..d83f890a25 100644
+--- a/hw/i386/fygo-board.c
++++ b/hw/i386/fygo-board.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include "hw/core/hardware-events.h"
+ #include "qemu/error-report.h"
+ #include "hw/acpi/piix4.h"
+ #include "hw/southbridge/ich9.h"
+@@ -103,6 +104,12 @@ void fygo_board_properties(PCMachineState *pcms)
+ {
+     Object *obj = OBJECT(pcms);
+ 
++    if (pcms->pcspk) {
++        object_property_add_alias(obj, "speaker-hz", OBJECT(pcms->pcspk),
++                                  "frequency");
++        object_property_add_alias(obj, "speaker-status", OBJECT(pcms->pcspk),
++                                  "speaker-status");
++    }
+     object_property_add(obj, "rtc-alarm", "any", fygo_get_rtc_alarm,
+                         NULL, NULL, NULL);
+     for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
+@@ -136,6 +143,9 @@ void fygo_board_finalize_resources(PCMachineState *pcms)
+         }
+         e820_add_entry(page, 4096, E820_RESERVED);
+     }
++    if (pcms->fygo_pm1 || pcms->fygo_hwm || pcms->fygo_gpio_page[0]) {
++        hardware_events_enable();
++    }
+     if (!pcms->fygo_pm1) {
+         return;
+     }
+diff --git a/hw/i386/pc.c b/hw/i386/pc.c
+index 8a46cf8d56..97b34302e8 100644
+--- a/hw/i386/pc.c
++++ b/hw/i386/pc.c
+@@ -1600,9 +1600,9 @@ static void pc_machine_initfn(Object *obj)
+     pcms->fd_bootchk = true;
+     pcms->default_bus_bypass_iommu = false;
+ 
+-    fygo_board_properties(pcms);
+     pc_system_flash_create(pcms);
+     pcms->pcspk = isa_new(TYPE_PC_SPEAKER);
++    fygo_board_properties(pcms);
+     object_property_add_alias(OBJECT(pcms), "pcspk-audiodev",
+                               OBJECT(pcms->pcspk), "audiodev");
+     if (pcmc->pci_enabled) {
+diff --git a/hw/ide/ahci.c b/hw/ide/ahci.c
+index 711f1764c2..1e363406b5 100644
+--- a/hw/ide/ahci.c
++++ b/hw/ide/ahci.c
+@@ -1175,13 +1175,15 @@ static void process_ncq_command(AHCIState *s, int port, const uint8_t *cmd_fis,
+      * (Once the NCQ command is COMPLETED, the device will send a SDB FIS with
+      * the interrupt bit set, which will clear PxSACT and raise an interrupt.)
+      */
+-    ahci_clear_cmd_issue(ad, slot);
+-
+     /*
+-     * In reality, for NCQ commands, PxCI is cleared after receiving a D2H FIS
+-     * without the interrupt bit set, but since ahci_write_fis_d2h() can raise
+-     * an IRQ on error, we need to call them in reverse order.
++     * Clear stale status before testing whether PxCI can be cleared. An
++     * aborted non-NCQ command (e.g. an unsupported SMART log read) raises
++     * TFES again on the next successful enqueue. Completion errors are
++     * reported separately by the Set Device Bits FIS.
+      */
++    ad->port.ifs[0].status = READY_STAT | SEEK_STAT;
++    ad->port.ifs[0].error = 0;
++    ahci_clear_cmd_issue(ad, slot);
+     ahci_write_fis_d2h(ad, false);
+ 
+     ncq_tfs->used = 1;
+diff --git a/hw/ide/meson.build b/hw/ide/meson.build
+index 470ff3f5ea..706690daee 100644
+--- a/hw/ide/meson.build
++++ b/hw/ide/meson.build
+@@ -1,5 +1,5 @@
+ system_ss.add(when: 'CONFIG_AHCI', if_true: files('ahci.c'))
+-system_ss.add(when: 'CONFIG_AHCI_ASMEDIA1062', if_true: files('asmedia1062.c'))
++system_ss.add(when: 'CONFIG_AHCI_ASMEDIA1062', if_true: files('asmedia1062.c', 'pcie-ahci.c'))
+ system_ss.add(when: 'CONFIG_AHCI_ICH9', if_true: files('ich.c'))
+ system_ss.add(when: 'CONFIG_AHCI_SYSBUS', if_true: files('ahci-sysbus.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('ahci-allwinner.c'))
+diff --git a/hw/ide/pcie-ahci.c b/hw/ide/pcie-ahci.c
+new file mode 100644
+index 0000000000..4dbce55499
+--- /dev/null
++++ b/hw/ide/pcie-ahci.c
+@@ -0,0 +1,186 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "hw/core/hotplug.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/msi.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pcie.h"
++#include "migration/vmstate.h"
++#include "ahci-internal.h"
++
++#define TYPE_PCIE_AHCI "pcie-ahci"
++OBJECT_DECLARE_SIMPLE_TYPE(PcieAHCIState, PCIE_AHCI)
++
++struct PcieAHCIState {
++    PCIDevice parent_obj;
++    AHCIState ahci;
++    IRQState irq;
++    uint32_t ports;
++};
++
++static void pcie_ahci_update_irq(void *opaque, int irq_num, int level)
++{
++    PcieAHCIState *s = opaque;
++    PCIDevice *dev = PCI_DEVICE(s);
++
++    if (msi_enabled(dev)) {
++        if (level) {
++            msi_notify(dev, 0);
++        }
++    } else {
++        pci_set_irq(dev, level);
++    }
++}
++
++static unsigned pcie_ahci_device_port(PcieAHCIState *s, DeviceState *dev)
++{
++    IDEBus *bus = IDE_BUS(dev->parent_bus);
++    unsigned port = bus->bus_id;
++
++    assert(port < s->ahci.ports);
++    assert(dev->parent_bus == BUS(&s->ahci.dev[port].port));
++    return port;
++}
++
++static void pcie_ahci_plug(HotplugHandler *handler, DeviceState *dev,
++                            Error **errp)
++{
++    PcieAHCIState *s = PCIE_AHCI(handler);
++    unsigned port = pcie_ahci_device_port(s, dev);
++
++    if (dev->hotplugged) {
++        ahci_port_device_changed(&s->ahci, port, true);
++    }
++}
++
++static void pcie_ahci_unplug(HotplugHandler *handler, DeviceState *dev,
++                              Error **errp)
++{
++    PcieAHCIState *s = PCIE_AHCI(handler);
++    unsigned port = pcie_ahci_device_port(s, dev);
++
++    ahci_port_device_changed(&s->ahci, port, false);
++    qdev_simple_device_unplug_cb(handler, dev, errp);
++}
++
++static void pcie_ahci_reset(DeviceState *dev)
++{
++    PcieAHCIState *s = PCIE_AHCI(dev);
++
++    ahci_reset(&s->ahci);
++}
++
++static void pcie_ahci_init(Object *obj)
++{
++    PcieAHCIState *s = PCIE_AHCI(obj);
++
++    qemu_init_irq_child(obj, "update-irq", &s->irq,
++                        pcie_ahci_update_irq, s, 0);
++    ahci_init(&s->ahci, DEVICE(obj));
++    s->ahci.irq = &s->irq;
++}
++
++static void pcie_ahci_realize(PCIDevice *dev, Error **errp)
++{
++    PcieAHCIState *s = PCIE_AHCI(dev);
++    int ret;
++    unsigned i;
++
++    /* A 4 KiB ABAR holds 256 global bytes and 30 port windows. */
++    if (!s->ports || s->ports > 30) {
++        error_setg(errp, "ports must be between 1 and 30");
++        return;
++    }
++    if (pcie_endpoint_cap_init(dev, 0x80) < 0) {
++        error_setg(errp, "PCIe capability initialization failed");
++        return;
++    }
++    ret = msi_init(dev, 0x50, 1, true, false, NULL);
++    assert(!ret || ret == -ENOTSUP);
++    pci_config_set_prog_interface(dev->config, AHCI_PROGMODE_MAJOR_REV_1);
++    dev->config[PCI_CACHE_LINE_SIZE] = 0x10;
++    pci_config_set_interrupt_pin(dev->config, 1);
++
++    s->ahci.ports = s->ports;
++    ahci_realize(&s->ahci, DEVICE(dev), pci_get_address_space(dev));
++    for (i = 0; i < s->ahci.ports; i++) {
++        s->ahci.dev[i].port_regs.cmd |= PORT_CMD_HPCP;
++        qbus_set_hotplug_handler(BUS(&s->ahci.dev[i].port), OBJECT(s));
++    }
++
++    pci_register_bar(dev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->ahci.mem);
++}
++
++static void pcie_ahci_exit(PCIDevice *dev)
++{
++    PcieAHCIState *s = PCIE_AHCI(dev);
++    unsigned i;
++
++    for (i = 0; i < s->ahci.ports; i++) {
++        qbus_set_hotplug_handler(BUS(&s->ahci.dev[i].port), NULL);
++    }
++    s->ahci.control_regs.ghc &= ~HOST_CTL_IRQ_EN;
++    ahci_uninit(&s->ahci);
++    msi_uninit(dev);
++    pcie_cap_exit(dev);
++}
++
++static const Property pcie_ahci_properties[] = {
++    DEFINE_PROP_UINT32("ports", PcieAHCIState, ports, 4),
++};
++
++static const VMStateDescription vmstate_pcie_ahci = {
++    .name = TYPE_PCIE_AHCI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, PcieAHCIState),
++        VMSTATE_AHCI(ahci, PcieAHCIState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void pcie_ahci_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
++    HotplugHandlerClass *hc = HOTPLUG_HANDLER_CLASS(klass);
++
++    pc->realize = pcie_ahci_realize;
++    pc->exit = pcie_ahci_exit;
++    pc->vendor_id = PCI_VENDOR_ID_REDHAT;
++    pc->device_id = 0x10fa; /* Local virtual controller, no physical model. */
++    pc->revision = 1;
++    pc->class_id = PCI_CLASS_STORAGE_SATA;
++    dc->desc = "Virtual PCIe AHCI controller";
++    device_class_set_props(dc, pcie_ahci_properties);
++    dc->vmsd = &vmstate_pcie_ahci;
++    device_class_set_legacy_reset(dc, pcie_ahci_reset);
++    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
++    hc->plug = pcie_ahci_plug;
++    hc->unplug = pcie_ahci_unplug;
++}
++
++static const TypeInfo pcie_ahci_info = {
++    .name = TYPE_PCIE_AHCI,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(PcieAHCIState),
++    .instance_init = pcie_ahci_init,
++    .class_init = pcie_ahci_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_PCIE_DEVICE },
++        { TYPE_HOTPLUG_HANDLER },
++        { },
++    },
++};
++
++static void pcie_ahci_register_types(void)
++{
++    type_register_static(&pcie_ahci_info);
++}
++
++type_init(pcie_ahci_register_types)
+diff --git a/hw/misc/it8613e.c b/hw/misc/it8613e.c
+index d0bff46f9f..2b27c412bb 100644
+--- a/hw/misc/it8613e.c
++++ b/hw/misc/it8613e.c
+@@ -9,10 +9,13 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/core/hardware-events.h"
+ #include "qemu/bitops.h"
+ #include "qemu/module.h"
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
++#include "qobject/qdict.h"
++#include "qobject/qlist.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/isa/isa.h"
+ #include "migration/vmstate.h"
+@@ -428,6 +431,10 @@ static void it8613e_sio_write(void *opaque, hwaddr addr, uint64_t val,
+          */
+         return;
+     }
++    if (s->sio_ldn == IT8613E_LDN_PME && s->sio_index == 0xf4) {
++        hardware_sample(DEVICE(s)->id, "sio", 0x4f4,
++                        regs[s->sio_index], data, "guest");
++    }
+     regs[s->sio_index] = data;
+ }
+ 
+@@ -468,7 +475,13 @@ static void it8613e_hwm_write(void *opaque, hwaddr addr, uint64_t val,
+             break;
+         }
+         regs = it8613e_current_hwm_regs(s);
++        hardware_sample(DEVICE(s)->id, "hwm",
++                        (it8613e_current_bank(s) << 8) | s->hwm_index,
++                        regs[s->hwm_index], data, "guest");
+         regs[s->hwm_index] = data;
++        if (regs != s->hwm_regs[0]) {
++            break;
++        }
+         for (i = 1; i <= 4; i++) {
+             if (s->fan_locked[i] &&
+                 it8613e_is_fan_tach_reg(i, s->hwm_index)) {
+@@ -540,6 +553,10 @@ static void it8613e_set_fan_rpm(Object *obj, Visitor *v, const char *name,
+         return;
+     }
+ 
++    if (DEVICE(s)->realized) {
++        hardware_sample(DEVICE(s)->id, "rpm", fan + 1,
++                        s->fan_rpm[fan], value, "external");
++    }
+     s->fan_rpm[fan] = value;
+     it8613e_set_fan_registers(s, fan, value);
+ }
+@@ -600,6 +617,10 @@ static void it8613e_set_temp_mc(Object *obj, Visitor *v, const char *name,
+         return;
+     }
+ 
++    if (DEVICE(s)->realized) {
++        hardware_sample(DEVICE(s)->id, "temperature", temp + 1,
++                        s->temp_mc[temp], value, "external");
++    }
+     s->temp_mc[temp] = value;
+     it8613e_set_temperature_register(s, temp);
+ }
+@@ -630,6 +651,10 @@ static void it8613e_set_in_mv(Object *obj, Visitor *v, const char *name,
+         return;
+     }
+ 
++    if (DEVICE(s)->realized) {
++        hardware_sample(DEVICE(s)->id, "voltage", vin,
++                        s->in_mv[vin], value, "external");
++    }
+     s->in_mv[vin] = value;
+     it8613e_set_voltage_register(s, vin);
+ }
+@@ -780,11 +805,49 @@ static const PropertyInfo it8613e_prop_int32 = {
+     .realized_set_allowed = true,
+ };
+ 
++/* Snapshot the register file without changing the guest's index or bank. */
++static void it8613e_snapshot(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    IT8613EState *s = IT8613E_SUPERIO(obj);
++    QDict *state = qdict_new();
++    QDict *inputs = qdict_new();
++    QList *banks = qlist_new();
++    QObject *result;
++
++    for (int i = 0; i < ARRAY_SIZE(s->hwm_regs); i++) {
++        char *buf = g_base64_encode(s->hwm_regs[i], sizeof(s->hwm_regs[i]));
++
++        qlist_append_str(banks, buf);
++        g_free(buf);
++    }
++    for (unsigned i = 1; i <= 4; i++) {
++        g_autofree char *key = g_strdup_printf("fan%u-rpm", i + 1);
++        qdict_put_int(inputs, key, s->fan_rpm[i]);
++    }
++    for (unsigned i = 0; i < 3; i++) {
++        g_autofree char *key = g_strdup_printf("temp%u-mc", i + 1);
++        qdict_put_int(inputs, key, s->temp_mc[i]);
++    }
++    for (unsigned i = 0; i < IT8613E_NUM_INS; i++) {
++        g_autofree char *key = g_strdup_printf("in%u-mv", i);
++        qdict_put_int(inputs, key, s->in_mv[i]);
++    }
++    qdict_put(state, "inputs", inputs);
++    qdict_put(state, "banks", banks);
++    qdict_put_int(state, "pme-f4", s->sio_ldn_regs[IT8613E_LDN_PME][0xf4]);
++    result = QOBJECT(state);
++    visit_type_any(v, name, &result, errp);
++    qobject_unref(result);
++}
++
+ static void it8613e_init(Object *obj)
+ {
+     IT8613EState *s = IT8613E_SUPERIO(obj);
+     unsigned i;
+ 
++    object_property_add(obj, "hardware-state", "any", it8613e_snapshot,
++                        NULL, NULL, NULL);
+     s->fan_rpm[1] = 1000;
+     s->fan_rpm[2] = 1200;
+     s->fan_rpm[3] = 900;
+diff --git a/hw/rtc/mc146818rtc.c b/hw/rtc/mc146818rtc.c
+index a409e6dcd5..0ee2148ed4 100644
+--- a/hw/rtc/mc146818rtc.c
++++ b/hw/rtc/mc146818rtc.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/core/hardware-events.h"
+ #include "qemu/cutils.h"
+ #include "qemu/module.h"
+ #include "qemu/bcd.h"
+@@ -65,6 +66,7 @@
+ 
+ #define RTC_ISA_BASE 0x70
+ 
++static void rtc_get_time(MC146818RtcState *s, struct tm *tm);
+ static void rtc_set_time(MC146818RtcState *s);
+ static void rtc_update_time(MC146818RtcState *s);
+ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm);
+@@ -393,6 +395,33 @@ static uint64_t get_next_alarm(MC146818RtcState *s)
+     hour = alarm_hour - cur_hour;
+     min = hour * MIN_PER_HOUR + alarm_min - cur_min;
+     sec = min * SEC_PER_MIN + alarm_sec - cur_sec;
++    if (s->alarm_day_at_reg_d && (s->cmos_data[RTC_REG_D] & 0x3f)) {
++        struct tm tm = { 0 };
++        int day = rtc_from_bcd(s, s->cmos_data[RTC_REG_D] & 0x3f);
++
++        rtc_get_time(s, &tm);
++        if (day >= 1 && day <= 31 && (day != tm.tm_mday || sec <= 0)) {
++            /* On a later date a wildcard first matches at midnight. */
++            int target = 0;
++            int now = (cur_hour * 60 + cur_min) * 60 + cur_sec;
++            time_t base = mktimegm(&tm);
++
++            for (int i = 0; i < 3; i++) {
++                int reg = RTC_HOURS_ALARM - 2 * i;
++                int field = rtc_from_bcd(s, s->cmos_data[reg]);
++
++                target = target * 60 + (field < 0 ? 0 :
++                         (i ? field : convert_hour(s, field)));
++            }
++            for (int n = 1; n <= 62; n++) {
++                time_t next = base + n * SEC_PER_DAY;
++
++                if (gmtime_r(&next, &tm) && tm.tm_mday == day) {
++                    return n * SEC_PER_DAY + target - now;
++                }
++            }
++        }
++    }
+     return sec <= 0 ? sec + SEC_PER_DAY : sec;
+ }
+ 
+@@ -435,6 +464,14 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
+         s->cmos_index = data & 0x7f;
+     } else {
+         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
++        if (s->alarm_day_at_reg_d &&
++            (s->cmos_index == RTC_SECONDS_ALARM ||
++             s->cmos_index == RTC_MINUTES_ALARM ||
++             s->cmos_index == RTC_HOURS_ALARM ||
++             s->cmos_index == RTC_REG_B || s->cmos_index == RTC_REG_D)) {
++            hardware_sample("rtc", "alarm", s->cmos_index,
++                            s->cmos_data[s->cmos_index], data, "guest");
++        }
+         switch(s->cmos_index) {
+         case RTC_SECONDS_ALARM:
+         case RTC_MINUTES_ALARM:
+@@ -539,6 +576,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
+             if (s->alarm_day_at_reg_d) {
+                 s->cmos_data[RTC_REG_D] =
+                     (s->cmos_data[RTC_REG_D] & 0xc0) | (data & 0x3f);
++                check_update_timer(s);
+             }
+             break;
+         default:
+@@ -871,6 +909,9 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
+     ISADevice *isadev = ISA_DEVICE(dev);
+     MC146818RtcState *s = MC146818_RTC(dev);
+ 
++    if (s->alarm_day_at_reg_d) {
++        hardware_events_enable();
++    }
+     s->cmos_data[RTC_REG_A] = 0x26;
+     s->cmos_data[RTC_REG_B] = 0x02;
+     s->cmos_data[RTC_REG_C] = 0x00;
+diff --git a/include/hw/core/hardware-events.h b/include/hw/core/hardware-events.h
+new file mode 100644
+index 0000000000..3ff95e7742
+--- /dev/null
++++ b/include/hw/core/hardware-events.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_CORE_HARDWARE_EVENTS_H
++#define HW_CORE_HARDWARE_EVENTS_H
++
++void hardware_events_enable(void);
++bool hardware_events_active(void);
++void hardware_sample(const char *id, const char *kind, uint32_t index,
++                     int64_t previous, int64_t value, const char *source);
++#endif
+diff --git a/qapi/misc.json b/qapi/misc.json
+index 9a0fdd8b98..5029fd72d1 100644
+--- a/qapi/misc.json
++++ b/qapi/misc.json
+@@ -600,6 +600,56 @@
+   'data': { 'vfu-id': 'str', 'vfu-qom-path': 'str',
+             'dev-id': 'str', 'dev-qom-path': 'str' } }
+ 
++##
++# @HardwareSample:
++#
++# @seq: Process-local sequence number.
++# @time: Virtual milliseconds.
++# @device: Device ID.
++# @kind: Signal name or register group.
++# @index: Channel or bank and register number.
++# @previous: Signal value before the operation.
++# @value: Sample value.
++# @source: Origin of the change.
++#
++# Since: 11.0
++##
++{ 'struct': 'HardwareSample',
++  'data': { 'seq': 'uint64', 'time': 'int', 'device': 'str',
++            'kind': 'str', 'index': 'uint32', 'previous': 'int',
++            'value': 'int', 'source': 'str' } }
++
++##
++# @HardwarePage:
++#
++# @oldest: First retained sequence.
++# @cursor: Last scanned sequence.
++# @latest: Last available sequence.
++# @items: Retained samples in ascending order.
++#
++# Since: 11.0
++##
++{ 'struct': 'HardwarePage',
++  'data': { 'oldest': 'uint64', 'cursor': 'uint64', 'latest': 'uint64',
++            'items': ['HardwareSample'] } }
++
++##
++# @query-hardware-events:
++#
++# @after: Exclusive sequence cursor.
++# @limit: Maximum samples, from 1 to 500.
++# @device: Optional device ID.
++# @kind: Optional signal filter.
++#
++# Returns: A page of recent hardware events.
++#
++# Since: 11.0
++##
++{ 'command': 'query-hardware-events',
++  'data': { 'after': 'uint64', 'limit': 'uint32',
++            '*device': 'str', '*kind': 'str' },
++  'returns': 'HardwarePage' }
++
+ ##
+ # @gpio:
+ #
+diff --git a/tests/qtest/ahci-test.c b/tests/qtest/ahci-test.c
+index 44799eea15..b182bc8862 100644
+--- a/tests/qtest/ahci-test.c
++++ b/tests/qtest/ahci-test.c
+@@ -1507,6 +1507,29 @@ static void test_reset_pending_callback(void)
+     ahci_shutdown(ahci);
+ }
+ 
++static void test_ncq_after_abort(void)
++{
++    AHCIQState *ahci = ahci_boot_and_enable(NULL);
++    uint8_t port = ahci_port_select(ahci);
++    AHCICommand *cmd = ahci_command_create(CMD_PACKET_ID);
++    uint64_t ptr = guest_alloc(&ahci->parent->alloc, AHCI_SECTOR_SIZE);
++    uint8_t buf[AHCI_SECTOR_SIZE];
++
++    /* IDENTIFY PACKET DEVICE is rejected by a normal ATA disk. */
++    ahci_command_set_buffer(cmd, ptr);
++    ahci_command_commit(ahci, cmd, port);
++    ahci_command_issue(ahci, cmd);
++    ASSERT_BIT_SET(ahci_px_rreg(ahci, port, AHCI_PX_IS), AHCI_PX_IS_TFES);
++    ahci_px_clr(ahci, port, AHCI_PX_CMD, AHCI_PX_CMD_ST);
++    ahci_px_wreg(ahci, port, AHCI_PX_IS, UINT32_MAX);
++    ahci_px_set(ahci, port, AHCI_PX_CMD, AHCI_PX_CMD_ST);
++    ahci_command_free(cmd);
++    guest_free(&ahci->parent->alloc, ptr);
++
++    ahci_io(ahci, port, READ_FPDMA_QUEUED, buf, sizeof(buf), 0);
++    ahci_shutdown(ahci);
++}
++
+ static void test_ncq_simple(void)
+ {
+     AHCIQState *ahci;
+@@ -2094,6 +2117,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/ahci/reset/pending_callback", test_reset_pending_callback);
+ 
+     qtest_add_func("/ahci/io/ncq/simple", test_ncq_simple);
++    qtest_add_func("/ahci/io/ncq/after-abort", test_ncq_after_abort);
+     qtest_add_func("/ahci/migrate/ncq/simple", test_migrate_ncq);
+     qtest_add_func("/ahci/io/ncq/retry", test_halted_ncq);
+     qtest_add_func("/ahci/migrate/ncq/halted", test_migrate_halted_ncq);
+diff --git a/tests/qtest/board-monitor.py b/tests/qtest/board-monitor.py
+new file mode 100644
+index 0000000000..32f5af8c9d
+--- /dev/null
++++ b/tests/qtest/board-monitor.py
+@@ -0,0 +1,146 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Run with python3 tests/qtest/board-monitor.py /path/to/qemu-system-x86_64."""
++import base64
++import json
++import socket
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++
++def run(binary, tmp, rtc_only=None):
++    path = str(tmp / 'monitor')
++    args = [binary, '-accel', 'qtest', '-display', 'none', '-nodefaults',
++            '-machine', 'q35,sata=off,fygo-hwm=2608,fygo-pm1=6144',
++            '-rtc', 'base=2026-01-30T12:00:00,clock=vm',
++            '-global', 'mc146818rtc.alarm-day-at-reg-d=on',
++            '-device', 'it8613e-superio,id=sio,hwm-addr=2608,pme-f4-default=128',
++            '-device', 'gpio,id=key,addr=0xfd6d0960,size=2,gpio-mask=2,default=2',
++            '-device', 'gpio,id=led,addr=0xfd6d0970,size=1,gpio-mask=0,write-mask=1',
++            '-device', 'pcie-ahci,id=ctl,ports=30',
++            '-device', 'ide-cd,bus=ctl.29,unit=0',
++            '-qtest', 'stdio', '-qtest-log', '/dev/null',
++            '-qmp', 'unix:' + path + ',server=on,wait=off']
++    if rtc_only:
++        args[args.index('-machine') + 1] = rtc_only
++        del args[args.index('-device'):args.index('-qtest')]
++    proc = subprocess.Popen(args, stdin=-1, stdout=-1, text=True)
++
++    def test(cmd):
++        print(cmd, file=proc.stdin, flush=True)
++        reply = proc.stdout.readline().split()
++        assert reply and reply[0] == 'OK', (cmd, reply)
++        if len(reply) > 1:
++            return int(reply[1], 0)
++
++    def reg(port, key, value=None):
++        test(f'outb {port} {key}')
++        if value is not None:
++            test(f'outb {port+1} {value}')
++        return test(f'inb {port+1}')
++
++    def qmp(command, **kw):
++        print(json.dumps(dict(execute=command, arguments=kw)), file=q, flush=True)
++        while True:
++            response = json.loads(q.readline())
++            if 'event' not in response:
++                return response['return']
++
++    def get(dev, key):
++        return qmp('qom-get', path='/machine/peripheral/' + dev, property=key)
++
++    def events(after=0, limit=100, **kw):
++        return qmp('query-hardware-events', after=after, limit=limit, **kw)
++
++    try:
++        test('inb 0x61')
++        sock = socket.socket(socket.AF_UNIX)
++        sock.connect(path)
++        q = sock.makefile('rw')
++        q.readline()
++        qmp('qmp_capabilities')
++        if rtc_only:
++            reg(112, 1, 0x25)
++            assert events(device='rtc')['items'][-1]['value'] == 0x25
++            qmp('quit')
++            assert proc.wait(timeout=5) == 0
++            return
++
++        speaker = dict(path='/machine', property='speaker-status')
++        assert qmp('qom-get', **speaker) == {'value': 0, 'completed': 0}
++        for divisor in (1193, 795, 795):
++            test('outb 0x43 0xb6')
++            test(f'outb 0x42 {divisor & 255}')
++            test(f'outb 0x42 {divisor >> 8}')
++            test('outb 0x61 3')
++            test('clock_step 50000000')
++        test('outb 0x61 0')
++        assert qmp('qom-get', **speaker) == {
++            'value': 0, 'completed': 1, 'last-hz': 1500, 'last-ms': 150}
++        tones = events(device='speaker', kind='beep')['items']
++        assert [(e['previous'], e['value']) for e in tones] == [
++            (0, 1000), (1000, 1500), (1500, 0)]
++        test('outw 0x1802 0x400')
++        test('outw 0x1802 0')
++        test('outw 0x1800 0x400')
++        writes = events(device='pm1')['items']
++        assert [(e['index'], e['value']) for e in writes] == [
++            (2, 1024), (2, 0), (0, 1024)]
++        assert writes[1]['previous'] == 1024
++        # Day 31 must not fire on day 30 at the same time.
++        for index, val in [(1, 2), (3, 0), (5, 0x12), (13, 0x31), (11, 0x22)]:
++            reg(112, index, val)
++        reg(112, 12)
++        test('clock_step 3000000000')
++        assert not reg(112, 12) & 32
++        test('clock_step 86400000000000')
++        assert reg(112, 12) & 32
++        reg(112, 13, 1)
++        test('clock_step 86400000000000')
++        assert reg(112, 12) & 32
++
++        qmp('qom-set', path='/machine/peripheral/sio', property='fan2-rpm', value=900)
++        assert reg(0xa35, 14) + 256 * reg(0xa35, 25) == 750
++        reg(0xa35, 6, 64)
++        reg(0xa35, 32, 67)
++        state = get('sio', 'hardware-state')
++        assert base64.b64decode(state['banks'][2])[32] == 67
++        assert test('inb 0xa36') == 67
++        for b in (135, 1, 85, 85):
++            test(f'outb 46 {b}')
++        reg(46, 7, 4)
++        reg(46, 244, 160)
++        assert get('sio', 'hardware-state')['pme-f4'] == 160
++        test('writeb 0xfd6d0970 255')
++        assert get('led', 'current-value') == 1
++        qmp('gpio', id='key', value=0, duration=1)
++        assert get('key', 'current-value') == 0
++        test('clock_step 1000000000')
++        assert get('key', 'current-value') == 2
++
++        for cmd in ('outb 67 182', 'outb 66 169', 'outb 66 4', 'outb 97 3',
++                    'clock_step 25000000', 'outb 97 0'):
++            test(cmd)
++        assert events(kind='duration-ms')['items'][-1]['value'] == 25
++        qmp('system_reset')
++        assert get('sio', 'hardware-state')['pme-f4'] == 128
++        assert get('sio', 'hardware-state')['inputs']['fan2-rpm'] == 900
++        assert len(events(kind='reset')['items']) >= 2
++        for i in range(4100):
++            test(f'writeb 0xfd6d0970 {i % 2}')
++        page = events(limit=2)
++        assert page['latest'] - page['oldest'] == 4095
++        assert events(page['cursor'], 1)['items'][0]['seq'] == page['cursor'] + 1
++        qmp('quit')
++        assert proc.wait(timeout=5) == 0
++    finally:
++        if proc.poll() is None:
++            proc.kill()
++            proc.wait()
++
++
++if __name__ == '__main__':
++    with tempfile.TemporaryDirectory() as directory:
++        for mode in [None, 'q35', 'pc']:
++            run(sys.argv[1], Path(directory), mode)

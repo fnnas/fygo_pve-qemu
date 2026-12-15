@@ -92,3 +92,6 @@ pve/9009-usb4-test-build.patch
 pve/9010-acpi-battery.patch
 pve/9011-usb-ups.patch
 pve/9012-usb4-peer.patch
+pve/9013-fygo-pc-resources.patch
+pve/9014-board-monitor.patch
+pve/9015-board-ec-pcie.patch

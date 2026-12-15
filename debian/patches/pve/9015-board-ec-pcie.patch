@@ -1,0 +1,1437 @@
+Description: Support IT5570 EC, CPU temperature, fan and PCIe board resources
+Origin: vendor, QEMU v11.0.3_hw/fygo-board
+X-QEMU-Base-Commit: 3194c740de00c33850d11bd7cfe0d6a6a940ce77
+X-QEMU-Commit: bea41a997685f00456d32900c530b6112cf671bc
+Forwarded: not-needed
+
+diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+index a999320e61..b21d9611af 100644
+--- a/hw/acpi/aml-build.c
++++ b/hw/acpi/aml-build.c
+@@ -2306,7 +2306,7 @@ void build_fadt(GArray *tbl, BIOSLinker *linker, const AcpiFadtData *f,
+     build_append_int_noprefix(tbl, 0, 2); /* FLUSH_STRIDE */
+     build_append_int_noprefix(tbl, 0, 1); /* DUTY_OFFSET */
+     build_append_int_noprefix(tbl, 0, 1); /* DUTY_WIDTH */
+-    build_append_int_noprefix(tbl, 0, 1); /* DAY_ALRM */
++    build_append_int_noprefix(tbl, f->rtc_day_alarm, 1); /* DAY_ALRM */
+     build_append_int_noprefix(tbl, 0, 1); /* MON_ALRM */
+     build_append_int_noprefix(tbl, f->rtc_century, 1); /* CENTURY */
+     /* IAPC_BOOT_ARCH */
+diff --git a/hw/acpi/core.c b/hw/acpi/core.c
+index 5e5620f13d..4242098ed3 100644
+--- a/hw/acpi/core.c
++++ b/hw/acpi/core.c
+@@ -439,20 +439,28 @@ void acpi_pm1_evt_reset(ACPIREGS *ar)
+ static uint64_t acpi_pm_evt_read(void *opaque, hwaddr addr, unsigned width)
+ {
+     ACPIREGS *ar = opaque;
+-    switch (addr) {
+-    case 0:
+-        return acpi_pm1_evt_get_sts(ar);
+-    case 2:
+-        return ar->pm1.evt.en;
+-    default:
+-        return 0;
+-    }
++    uint16_t value = addr < 2 ? acpi_pm1_evt_get_sts(ar) : ar->pm1.evt.en;
++
++    return value >> ((addr & 1) * 8);
+ }
+ 
+ static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned width)
+ {
+     ACPIREGS *ar = opaque;
++    /*
++     * Byte-wide PIO is common for indexed board drivers. Preserve the
++     * untouched enable byte, but never echo W1C status bits back.
++     */
++    if (width == 1) {
++        unsigned shift = (addr & 1) * 8;
++
++        val = (val & 0xff) << shift;
++        if (addr >= 2) {
++            val |= ar->pm1.evt.en & ~(0xffu << shift);
++        }
++        addr &= ~1ULL;
++    }
+     switch (addr) {
+     case 0:
+         hardware_sample("pm1", "pm1-sts", 0, ar->pm1.evt.sts, val, "guest");
+@@ -470,7 +478,7 @@ static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
+ static const MemoryRegionOps acpi_pm_evt_ops = {
+     .read = acpi_pm_evt_read,
+     .write = acpi_pm_evt_write,
+-    .impl.min_access_size = 2,
++    .impl.min_access_size = 1,
+     .valid.min_access_size = 1,
+     .valid.max_access_size = 2,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+diff --git a/hw/gpio/gpio.c b/hw/gpio/gpio.c
+index c2c729ef1b..c4225821fe 100644
+--- a/hw/gpio/gpio.c
++++ b/hw/gpio/gpio.c
+@@ -32,6 +32,9 @@ struct GPIOState {
+     uint32_t size;
+     uint32_t gpio_mask;
+     uint32_t write_mask;
++    uint32_t read_mask;
++    uint32_t w1c;
++    uint8_t pio;
+     uint32_t default_value;
+     uint32_t value;
+     int64_t changed_ms;
+@@ -63,7 +66,7 @@ static uint64_t gpio_read(void *opaque, hwaddr addr, unsigned size)
+     GPIOState *s = opaque;
+     uint64_t mask = (UINT64_C(1) << (size * 8)) - 1;
+ 
+-    return (s->value >> (addr * 8)) & mask;
++    return ((s->value & s->read_mask) >> (addr * 8)) & mask;
+ }
+ 
+ static void gpio_write(void *opaque, hwaddr addr, uint64_t data,
+@@ -77,7 +80,10 @@ static void gpio_write(void *opaque, hwaddr addr, uint64_t data,
+     if (mask) {
+         uint32_t old = s->value;
+ 
+-        s->value = (s->value & ~mask) | ((data << shift) & mask);
++        uint32_t bits = data << shift;
++
++        s->value = (old & ~mask) | (bits & mask & ~s->w1c) |
++                   (old & mask & s->w1c & ~bits);
+         hardware_sample(DEVICE(s)->id, "register", 0, old, s->value, "guest");
+     }
+ }
+@@ -232,19 +238,35 @@ static void gpio_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
+-    section = memory_region_find(get_system_memory(), s->addr, s->size);
+-    if (section.mr) {
+-        error_setg(errp, "GPIO range at 0x%" PRIx64
+-                   " overlaps region '%s'", s->addr,
+-                   memory_region_name(section.mr));
+-        memory_region_unref(section.mr);
++    if (s->w1c & ~s->write_mask) {
++        error_setg(errp, "write-one-clear bits must be writable");
++        return;
++    }
++    if (s->pio > 1 || (s->pio && s->addr > 0x10000 - s->size)) {
++        error_setg(errp, "I/O port outside 16-bit address space");
+         return;
+     }
++    for (unsigned i = 0; i < s->size; i++) {
++        MemoryRegion *space = s->pio ? get_system_io() : get_system_memory();
++
++        section = memory_region_find(space, s->addr + i, 1);
++        if (section.mr && section.mr != space) {
++            error_setg(errp, "GPIO range at 0x%" PRIx64
++                       " overlaps region '%s'", s->addr,
++                       memory_region_name(section.mr));
++            memory_region_unref(section.mr);
++            return;
++        }
++        if (section.mr) {
++            memory_region_unref(section.mr);
++        }
++    }
+ 
+     s->value = s->default_value;
+     memory_region_init_io(&s->mmio, OBJECT(s), &gpio_ops, s,
+                           TYPE_GPIO, s->size);
+-    memory_region_add_subregion(get_system_memory(), s->addr, &s->mmio);
++    memory_region_add_subregion(s->pio ? get_system_io() : get_system_memory(),
++                                s->addr, &s->mmio);
+     /* 无总线设备不在系统总线的复位树中。 */
+     object_property_add(OBJECT(s), "level-ms", "int", gpio_age,
+                         NULL, NULL, NULL);
+@@ -259,7 +281,8 @@ static void gpio_unrealize(DeviceState *dev)
+ 
+     timer_del(&s->timer);
+     qemu_unregister_resettable(OBJECT(s));
+-    memory_region_del_subregion(get_system_memory(), &s->mmio);
++    memory_region_del_subregion(s->pio ? get_system_io() : get_system_memory(),
++                                &s->mmio);
+ }
+ 
+ static void gpio_init(Object *obj)
+@@ -284,14 +307,17 @@ static char *gpio_vmstate_id(VMStateIf *obj)
+ 
+ static const VMStateDescription vmstate_gpio = {
+     .name = TYPE_GPIO,
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT64_EQUAL(addr, GPIOState, "addr differs"),
+         VMSTATE_UINT32_EQUAL(size, GPIOState, "size differs"),
+         VMSTATE_UINT32_EQUAL(gpio_mask, GPIOState, "gpio-mask differs"),
+         VMSTATE_UINT32_EQUAL(write_mask, GPIOState, "write-mask differs"),
+         VMSTATE_UINT32_EQUAL(default_value, GPIOState, "default differs"),
++        VMSTATE_UINT8_EQUAL(pio, GPIOState, "access differs"),
++        VMSTATE_UINT32_EQUAL(read_mask, GPIOState, "read mask differs"),
++        VMSTATE_UINT32_EQUAL(w1c, GPIOState, "clear mask differs"),
+         VMSTATE_UINT32(value, GPIOState),
+         VMSTATE_TIMER(timer, GPIOState),
+         VMSTATE_END_OF_LIST()
+@@ -302,6 +328,9 @@ static const Property gpio_properties[] = {
+     DEFINE_PROP_UINT64("addr", GPIOState, addr, UINT64_MAX),
+     DEFINE_PROP_UINT32("size", GPIOState, size, 4),
+     DEFINE_PROP_UINT32("gpio-mask", GPIOState, gpio_mask, UINT32_MAX),
++    DEFINE_PROP_UINT8("pio", GPIOState, pio, false),
++    DEFINE_PROP_UINT32("read-mask", GPIOState, read_mask, UINT32_MAX),
++    DEFINE_PROP_UINT32("w1c", GPIOState, w1c, 0),
+     DEFINE_PROP_UINT32("write-mask", GPIOState, write_mask, 0),
+     DEFINE_PROP_UINT32("default", GPIOState, default_value, 0),
+ };
+diff --git a/hw/i386/Kconfig b/hw/i386/Kconfig
+index 7f259b8e6b..b31119242b 100644
+--- a/hw/i386/Kconfig
++++ b/hw/i386/Kconfig
+@@ -123,6 +123,7 @@ config FYGO_PC_DEVICES
+     select PCIE_PORT
+     select AHCI_ASMEDIA1062
+     select NVME_PCI
++    select IT5570
+     select IT8613E
+     select USB_XHCI_PCI
+     select USB_STORAGE_CLASSIC
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 93c2362a9a..6f991d4b10 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -49,6 +49,7 @@
+ #include "hw/acpi/erst.h"
+ #include "hw/acpi/piix4.h"
+ #include "system/tpm_backend.h"
++#include "hw/rtc/mc146818rtc.h"
+ #include "hw/rtc/mc146818rtc_regs.h"
+ #include "migration/vmstate.h"
+ #include "hw/mem/memory-device.h"
+@@ -163,6 +164,9 @@ static void init_common_fadt_data(MachineState *ms, Object *o,
+             ((ms->smp.max_cpus > 8) ?
+                         (1 << ACPI_FADT_F_FORCE_APIC_CLUSTER_MODEL) : 0),
+         .int_model = 1 /* Multiple APIC */,
++        .rtc_day_alarm = x86ms->rtc &&
++                         MC146818_RTC(x86ms->rtc)->alarm_day_at_reg_d ?
++                         RTC_REG_D : 0,
+         .rtc_century = RTC_CENTURY,
+         .plvl2_lat = 0xfff /* C2 state not supported */,
+         .plvl3_lat = 0xfff /* C3 state not supported */,
+@@ -1084,11 +1088,16 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+                             0x0000, root_bus_limit + 1));
+     aml_append(crs, aml_io(AML_DECODE16, 0x0CF8, 0x0CF8, 0x01, 0x08));
+ 
++    uint64_t mmio_end = range_upb(pci_hole);
++
+     for (size_t idx = 0; idx < ARRAY_SIZE(pcms->fygo_gpio_page); idx++) {
+-        uint32_t page = pcms->fygo_gpio_page[idx];
++        uint64_t page = pcms->fygo_gpio_page[idx];
+ 
+-        if (page) {
+-            crs_range_insert(crs_range_set.mem_ranges, page, page + 4095);
++        if (page > UINT32_MAX) {
++            crs_range_insert(crs_range_set.mem_64bit_ranges, page, page + 4095);
++        } else if (page) {
++            /* A PCI bridge needs a contiguous window covering all children. */
++            mmio_end = MIN(mmio_end, (page & ~0xfffffULL) - 1);
+         }
+     }
+     if (pcms->fygo_sio || pcms->fygo_hwm || pcms->fygo_pm1) {
+@@ -1146,7 +1155,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+ 
+     crs_replace_with_free_ranges(crs_range_set.mem_ranges,
+                                  range_lob(pci_hole),
+-                                 range_upb(pci_hole));
++                                 mmio_end);
+     for (i = 0; i < crs_range_set.mem_ranges->len; i++) {
+         entry = g_ptr_array_index(crs_range_set.mem_ranges, i);
+         aml_append(crs,
+diff --git a/hw/i386/fygo-board.c b/hw/i386/fygo-board.c
+index d83f890a25..9d24823a81 100644
+--- a/hw/i386/fygo-board.c
++++ b/hw/i386/fygo-board.c
+@@ -13,6 +13,7 @@
+ 
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
++#include "cpu.h"
+ #include "qobject/qdict.h"
+ #include "qobject/qnum.h"
+ #include "hw/rtc/mc146818rtc_regs.h"
+@@ -74,6 +75,11 @@ static void fygo_get_rtc_alarm(Object *obj, Visitor *v, const char *name,
+     hour_24 = reg_b & REG_B_24H;
+     hour = mc146818rtc_get_cmos_data(rtc, RTC_HOURS_ALARM);
+     alarm = qdict_new();
++    if (hardware_events_active()) {
++        g_autofree char *upper = g_base64_encode(rtc->cmos_data + 64, 64);
++
++        qdict_put_str(alarm, "extended-cmos", upper);
++    }
+     qdict_put_bool(alarm, "enabled", reg_b & REG_B_AIE);
+     qdict_put_bool(alarm, "pm1-enabled", regs && (regs->pm1.evt.en &
+                    ACPI_BITMASK_RT_CLOCK_ENABLE));
+@@ -100,10 +106,55 @@ static void fygo_get_rtc_alarm(Object *obj, Visitor *v, const char *name,
+     qobject_unref(result);
+ }
+ 
++static bool get_coretemp(Object *obj, Error **errp)
++{
++    return X86_MACHINE(obj)->coretemp;
++}
++
++static void set_coretemp(Object *obj, bool enabled, Error **errp)
++{
++    if (phase_check(PHASE_ACCEL_CREATED)) {
++        error_setg(errp, "coretemp must be configured before startup");
++        return;
++    }
++    X86_MACHINE(obj)->coretemp = enabled;
++}
++
++static void get_cpu_temperature(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    int32_t value = qatomic_read(&X86_MACHINE(obj)->cpu_temperature);
++
++    visit_type_int32(v, name, &value, errp);
++}
++
++static void set_cpu_temperature(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    X86MachineState *ms = X86_MACHINE(obj);
++    int32_t value;
++    int previous;
++
++    if (!visit_type_int32(v, name, &value, errp)) {
++        return;
++    }
++    if (value < 0 || value > X86_CORETEMP_TJMAX) {
++        error_setg(errp, "CPU temperature must be between 0 and %d C",
++                   X86_CORETEMP_TJMAX);
++        return;
++    }
++    previous = qatomic_xchg(&ms->cpu_temperature, value);
++    if (value != previous) {
++        hardware_sample("cpu", "temperature", 0, previous, value, "external");
++    }
++}
++
+ void fygo_board_properties(PCMachineState *pcms)
+ {
+     Object *obj = OBJECT(pcms);
+ 
++    X86_MACHINE(obj)->cpu_temperature = 40;
++    object_property_add_bool(obj, "coretemp", get_coretemp, set_coretemp);
+     if (pcms->pcspk) {
+         object_property_add_alias(obj, "speaker-hz", OBJECT(pcms->pcspk),
+                                   "frequency");
+@@ -116,7 +167,7 @@ void fygo_board_properties(PCMachineState *pcms)
+         g_autofree char *name = i ? g_strdup_printf("fygo-gpio-page%zu", i)
+                                   : g_strdup("fygo-gpio-page");
+ 
+-        object_property_add_uint32_ptr(obj, name, &pcms->fygo_gpio_page[i],
++        object_property_add_uint64_ptr(obj, name, &pcms->fygo_gpio_page[i],
+                                        OBJ_PROP_FLAG_READWRITE);
+     }
+     object_property_add_uint16_ptr(obj, "fygo-hwm",
+@@ -131,8 +182,14 @@ void fygo_board_finalize_resources(PCMachineState *pcms)
+ {
+     ACPIREGS *regs;
+ 
++    if (X86_MACHINE(pcms)->coretemp) {
++        hardware_events_enable();
++        object_property_add(OBJECT(pcms), "cpu-temperature", "int",
++                            get_cpu_temperature, set_cpu_temperature,
++                            NULL, NULL);
++    }
+     for (size_t i = 0; i < ARRAY_SIZE(pcms->fygo_gpio_page); i++) {
+-        uint32_t page = pcms->fygo_gpio_page[i];
++        uint64_t page = pcms->fygo_gpio_page[i];
+ 
+         if (!page) {
+             continue;
+diff --git a/hw/ide/pcie-ahci.c b/hw/ide/pcie-ahci.c
+index 4dbce55499..dc67323274 100644
+--- a/hw/ide/pcie-ahci.c
++++ b/hw/ide/pcie-ahci.c
+@@ -6,6 +6,7 @@
+ #include "hw/core/hotplug.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/pci/board-identity.h"
+ #include "hw/pci/msi.h"
+ #include "hw/pci/pci.h"
+ #include "hw/pci/pcie.h"
+@@ -20,6 +21,7 @@ struct PcieAHCIState {
+     AHCIState ahci;
+     IRQState irq;
+     uint32_t ports;
++    BoardPCIIdentity identity;
+ };
+ 
+ static void pcie_ahci_update_irq(void *opaque, int irq_num, int level)
+@@ -101,6 +103,7 @@ static void pcie_ahci_realize(PCIDevice *dev, Error **errp)
+     }
+     ret = msi_init(dev, 0x50, 1, true, false, NULL);
+     assert(!ret || ret == -ENOTSUP);
++    board_pci_identity(dev, &s->identity);
+     pci_config_set_prog_interface(dev->config, AHCI_PROGMODE_MAJOR_REV_1);
+     dev->config[PCI_CACHE_LINE_SIZE] = 0x10;
+     pci_config_set_interrupt_pin(dev->config, 1);
+@@ -130,6 +133,10 @@ static void pcie_ahci_exit(PCIDevice *dev)
+ }
+ 
+ static const Property pcie_ahci_properties[] = {
++    DEFINE_PROP_UINT16("board-vendor", PcieAHCIState, identity.vendor, 0),
++    DEFINE_PROP_UINT16("board-device", PcieAHCIState, identity.device,
++                       UINT16_MAX),
++    DEFINE_PROP_UINT8("board-revision", PcieAHCIState, identity.revision, 0),
+     DEFINE_PROP_UINT32("ports", PcieAHCIState, ports, 4),
+ };
+ 
+diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+index 51dc680029..d476a55bb8 100644
+--- a/hw/isa/lpc_ich9.c
++++ b/hw/isa/lpc_ich9.c
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/core/hardware-events.h"
+ #include "qemu/log.h"
+ #include "cpu.h"
+ #include "qapi/error.h"
+@@ -464,6 +465,10 @@ static void ich9_apm_ctrl_changed(uint32_t val, void *arg)
+ {
+     ICH9LPCState *lpc = arg;
+ 
++    if (hardware_events_active()) {
++        hardware_sample("apm", "command", 0xb2, 0, val, "guest");
++    }
++
+     /* ACPI specs 3.0, 4.7.2.5 */
+     acpi_pm1_cnt_update(&lpc->pm.acpi_regs,
+                         val == ICH9_APM_ACPI_ENABLE,
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 5c36ba405e..c3ae60f5d7 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -15,6 +15,10 @@ config ISA_DEBUG
+     bool
+     depends on ISA_BUS
+ 
++config IT5570
++    bool
++    depends on ISA_BUS
++
+ config IT8613E
+     bool
+     default y if ISA_BUS
+diff --git a/hw/misc/it5570.c b/hw/misc/it5570.c
+new file mode 100644
+index 0000000000..08962bf3c7
+--- /dev/null
++++ b/hw/misc/it5570.c
+@@ -0,0 +1,391 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* IT5570 Super I/O, hwmon and firmware mailbox transports. */
++#include "qemu/osdep.h"
++#include "ite-sio.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/core/hardware-events.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/isa/isa.h"
++#include "migration/vmstate.h"
++
++#define TYPE_IT5570 "it5570"
++OBJECT_DECLARE_SIMPLE_TYPE(IT5570State, IT5570)
++
++struct IT5570State {
++    ISADevice parent;
++    MemoryRegion sio_io;
++    uint16_t sio, target, rpm[3], mv[8];
++    uint8_t key, reg, d2, ldn;
++    MemoryRegion cmd_io, data_io, bram_io;
++    uint8_t ram[65536], bram[256];
++    uint8_t index, cmd, result, status, address;
++    bool mailbox;
++    uint16_t sensor, input;
++};
++
++/*
++ * IT5570 7.11.4 and 7.12.4. Tachometers count 9.2 MHz / 128,
++ * with two pulses per revolution. PWM duty is independent of tach input.
++ */
++static const uint16_t tach[] = { 0x181e, 0x1820, 0x1845 };
++static const uint16_t adc[] = {
++    0x1918, 0x1907, 0x190a, 0x190d, 0x1939, 0x193c, 0x193f, 0x1942
++};
++
++static void update_samples(IT5570State *s)
++{
++    for (int i = 0; i < ARRAY_SIZE(tach); i++) {
++        unsigned rpm = s->rpm[i];
++        unsigned count = rpm ? (2156250 + rpm / 2) / rpm : 0;
++
++        stw_le_p(s->ram + tach[i], MIN(count, UINT16_MAX));
++    }
++    for (int i = 0; i < ARRAY_SIZE(adc); i++) {
++        uint16_t raw = (s->mv[i] * 1023 + 1500) / 3000;
++
++        if (i < 4) {
++            stw_le_p(s->ram + adc[i], raw);
++        } else {
++            stw_be_p(s->ram + adc[i], raw);
++        }
++    }
++    s->ram[0x1944] = 0xff;
++    if (s->mailbox) {
++        stw_be_p(s->ram + s->sensor, s->rpm[1]);
++    }
++}
++
++static void ec_store(IT5570State *s, uint16_t addr, uint8_t value)
++{
++    if (addr >= 0x1900 && addr <= 0x1944) {
++        return;
++    }
++    for (int i = 0; i < ARRAY_SIZE(tach); i++) {
++        if (addr == tach[i] || addr == tach[i] + 1) {
++            return;
++        }
++    }
++    if (s->mailbox) {
++        if (addr == s->sensor || addr == s->sensor + 1) {
++            return;
++        }
++        /* Firmware manual duty request updates DCR1. */
++        if (addr == 0x9133) {
++            ec_store(s, 0x1803, value);
++        }
++    } else if (addr == s->sensor) {
++        s->input = value;
++    }
++    hardware_sample(DEVICE(s)->id, "register", addr, s->ram[addr], value,
++                    "guest");
++    s->ram[addr] = value;
++}
++
++static uint64_t ec_status(void *opaque, hwaddr off, unsigned size)
++{
++    IT5570State *s = opaque;
++
++    return s->status;
++}
++
++static void ec_command(void *opaque, hwaddr off, uint64_t value, unsigned size)
++{
++    IT5570State *s = opaque;
++    uint16_t addr = (s->bram[6] << 8) | s->bram[7];
++
++    s->cmd = value;
++    s->status = s->result = 0;
++    if (s->mailbox) {
++        if (value == 1) {
++            s->bram[8] = s->ram[addr];
++        } else if (value == 2) {
++            ec_store(s, addr, s->bram[8]);
++        } else {
++            return;
++        }
++        s->result = 0xfa;
++        s->status = 1;
++    } else if (value == 0x84) {
++        s->status = 1; /* No queued ACPI event. */
++    }
++}
++
++static uint64_t ec_data_read(void *opaque, hwaddr off, unsigned size)
++{
++    IT5570State *s = opaque;
++
++    s->status = 0;
++    return s->result;
++}
++
++static void ec_data_write(void *opaque, hwaddr off, uint64_t value,
++                          unsigned size)
++{
++    IT5570State *s = opaque;
++
++    if (s->mailbox) {
++        return;
++    }
++    switch (s->cmd) {
++    case 0x80:
++        s->result = s->ram[(uint8_t)value];
++        s->status = 1;
++        s->cmd = 0;
++        break;
++    case 0x81:
++        s->address = value;
++        s->cmd = 1;
++        break;
++    case 1:
++        ec_store(s, s->address, value);
++        s->cmd = 0;
++        break;
++    }
++}
++
++static uint64_t ec_bram_read(void *opaque, hwaddr off, unsigned size)
++{
++    IT5570State *s = opaque;
++
++    return off ? s->bram[s->index] : s->index;
++}
++
++static void ec_bram_write(void *opaque, hwaddr off, uint64_t value,
++                          unsigned size)
++{
++    IT5570State *s = opaque;
++
++    if (off) {
++        s->bram[s->index] = value;
++    } else {
++        s->index = value;
++    }
++}
++
++#define EC_OPS(r, w) { .read = (r), .write = (w), \
++    .endianness = DEVICE_LITTLE_ENDIAN, \
++    .valid.min_access_size = 1, .valid.max_access_size = 1 }
++
++static const MemoryRegionOps cmd_ops = EC_OPS(ec_status, ec_command);
++static const MemoryRegionOps data_ops = EC_OPS(ec_data_read, ec_data_write);
++static const MemoryRegionOps bram_ops = EC_OPS(ec_bram_read, ec_bram_write);
++
++static uint64_t sio_read(void *opaque, hwaddr off, unsigned size)
++{
++    IT5570State *s = opaque;
++
++    if (s->key != 4) {
++        return 0xff;
++    }
++    if (!off) {
++        return s->reg;
++    }
++    switch (s->reg) {
++    case 0x07: return s->ldn;
++    case 0x20: return 0x55;
++    case 0x21: return 0x70;
++    case 0x22: return 1;
++    case 0x23: return 1;
++    case 0x2e: return s->d2;
++    case 0x2f:
++        switch (s->d2) {
++        case 0x10: return s->target & 0xff;
++        case 0x11: return s->target >> 8;
++        case 0x12: return s->ram[s->target];
++        }
++    }
++    return 0;
++}
++
++static void sio_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
++{
++    IT5570State *s = opaque;
++
++    if (s->key < 4) {
++        s->key = off ? 0 : ite_sio_next_step(s->sio, s->key, value);
++    } else if (!off) {
++        s->reg = value;
++    } else if (s->reg == 2 && value == 2) {
++        s->key = 0;
++    } else if (s->reg == 7) {
++        s->ldn = value;
++    } else if (s->reg == 0x2e) {
++        s->d2 = value;
++    } else if (s->reg == 0x2f) {
++        switch (s->d2) {
++        case 0x10:
++            s->target = deposit32(s->target, 0, 8, value);
++            break;
++        case 0x11:
++            s->target = deposit32(s->target, 8, 8, value);
++            break;
++        case 0x12:
++            ec_store(s, s->target, value);
++            break;
++        }
++    }
++}
++
++static const MemoryRegionOps sio_ops = EC_OPS(sio_read, sio_write);
++
++static void ec_get(Object *obj, Visitor *v, const char *name, void *opaque,
++                   Error **errp)
++{
++    uint16_t value = *(uint16_t *)opaque;
++
++    visit_type_uint16(v, name, &value, errp);
++}
++
++static void ec_set(Object *obj, Visitor *v, const char *name, void *opaque,
++                   Error **errp)
++{
++    IT5570State *s = IT5570(obj);
++    uint16_t *sample = opaque;
++    uint16_t value;
++
++    if (!visit_type_uint16(v, name, &value, errp)) {
++        return;
++    }
++    if ((name[0] == 'v' && value > 3000) ||
++        (name[0] == 'f' && value && value < 33) ||
++        (sample == &s->input && value > UINT8_MAX)) {
++        error_setg(errp, "Invalid IT5570 input for %s", name);
++        return;
++    }
++    if (DEVICE(s)->realized) {
++        hardware_sample(DEVICE(s)->id, name, 0, *sample, value, "external");
++    }
++    *sample = value;
++    if (sample == &s->input && !s->mailbox) {
++        s->ram[s->sensor] = value;
++    }
++    update_samples(s);
++}
++
++static void ec_snapshot(Object *obj, Visitor *v, const char *name,
++                        void *opaque, Error **errp)
++{
++    IT5570State *s = IT5570(obj);
++    g_autofree char *data = g_base64_encode(s->ram, sizeof(s->ram));
++
++    visit_type_str(v, name, &data, errp);
++}
++
++static void ec_reset(DeviceState *dev)
++{
++    IT5570State *s = IT5570(dev);
++
++    memset(s->ram, 0, sizeof(s->ram));
++    memset(s->bram, 0, sizeof(s->bram));
++    s->index = s->cmd = s->result = s->status = s->address = 0;
++    s->key = s->reg = s->d2 = s->ldn = s->target = 0;
++    s->ram[0x1801] = 255;
++    if (!s->mailbox) {
++        s->ram[s->sensor] = s->input;
++    }
++    update_samples(s);
++}
++
++static void ec_realize(DeviceState *dev, Error **errp)
++{
++    IT5570State *s = IT5570(dev);
++    ISADevice *isa = ISA_DEVICE(dev);
++
++    if (s->sio != 0x2e && s->sio != 0x4e) {
++        error_setg(errp, "IT5570 requires port 0x2e or 0x4e");
++        return;
++    }
++    s->sensor = s->mailbox ? 0x90f3 : 0x50;
++    memory_region_init_io(&s->sio_io, OBJECT(dev), &sio_ops, s, "it5570", 2);
++    isa_register_ioport(isa, &s->sio_io, s->sio);
++    hardware_events_enable();
++    memory_region_init_io(&s->cmd_io, OBJECT(dev), &cmd_ops, s, "ec-cmd", 1);
++    memory_region_init_io(&s->data_io, OBJECT(dev), &data_ops, s, "ec-data", 1);
++    isa_register_ioport(isa, &s->cmd_io, s->mailbox ? 0x6c : 0x66);
++    isa_register_ioport(isa, &s->data_io, s->mailbox ? 0x68 : 0x62);
++    if (s->mailbox) {
++        memory_region_init_io(&s->bram_io, OBJECT(dev), &bram_ops, s,
++                              "ec-bram", 2);
++        isa_register_ioport(isa, &s->bram_io, 0x360);
++    }
++}
++
++static const VMStateDescription ec_state = {
++    .name = TYPE_IT5570,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8_ARRAY(ram, IT5570State, 65536),
++        VMSTATE_UINT8_ARRAY(bram, IT5570State, 256),
++        VMSTATE_UINT8(index, IT5570State),
++        VMSTATE_UINT8(cmd, IT5570State),
++        VMSTATE_UINT8(result, IT5570State),
++        VMSTATE_UINT8(status, IT5570State),
++        VMSTATE_UINT8(address, IT5570State),
++        VMSTATE_UINT8(key, IT5570State),
++        VMSTATE_UINT8(reg, IT5570State),
++        VMSTATE_UINT8(d2, IT5570State),
++        VMSTATE_UINT8(ldn, IT5570State),
++        VMSTATE_UINT16(target, IT5570State),
++        VMSTATE_UINT16_ARRAY(rpm, IT5570State, 3),
++        VMSTATE_UINT16_ARRAY(mv, IT5570State, 8),
++        VMSTATE_UINT16(input, IT5570State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property ec_props[] = {
++    DEFINE_PROP_BOOL("mailbox", IT5570State, mailbox, false),
++    DEFINE_PROP_UINT16("sio-addr", IT5570State, sio, 0x2e),
++};
++
++static void ec_init(Object *obj)
++{
++    IT5570State *s = IT5570(obj);
++
++    for (int i = 0; i < ARRAY_SIZE(s->rpm); i++) {
++        g_autofree char *prop = g_strdup_printf("fan%d-rpm", i + 1);
++
++        s->rpm[i] = 1200;
++        object_property_add(obj, prop, "uint16", ec_get, ec_set, NULL,
++                            &s->rpm[i]);
++    }
++    for (int i = 0; i < ARRAY_SIZE(s->mv); i++) {
++        g_autofree char *prop = g_strdup_printf("vin%d-mv", i);
++
++        s->mv[i] = 1500;
++        object_property_add(obj, prop, "uint16", ec_get, ec_set, NULL,
++                            &s->mv[i]);
++    }
++    object_property_add(obj, "input", "uint16", ec_get, ec_set, NULL,
++                        &s->input);
++    object_property_add(obj, "registers", "string", ec_snapshot, NULL,
++                        NULL, NULL);
++}
++
++static void ec_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = ec_realize;
++    dc->vmsd = &ec_state;
++    dc->user_creatable = true;
++    dc->hotpluggable = false;
++    device_class_set_legacy_reset(dc, ec_reset);
++    device_class_set_props(dc, ec_props);
++}
++
++static const TypeInfo ec_type = {
++    .name = TYPE_IT5570,
++    .parent = TYPE_ISA_DEVICE,
++    .instance_size = sizeof(IT5570State),
++    .instance_init = ec_init,
++    .class_init = ec_class_init,
++};
++static void ec_register_types(void)
++{
++    type_register_static(&ec_type);
++}
++type_init(ec_register_types)
+diff --git a/hw/misc/it8613e.c b/hw/misc/it8613e.c
+index 2b27c412bb..d7794c0875 100644
+--- a/hw/misc/it8613e.c
++++ b/hw/misc/it8613e.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "ite-sio.h"
+ #include "hw/core/hardware-events.h"
+ #include "qemu/bitops.h"
+ #include "qemu/module.h"
+@@ -82,6 +83,9 @@ struct IT8613EState {
+ 
+     MemoryRegion sio_io;
+     MemoryRegion hwm_io;
++    MemoryRegion gpio_io;
++    uint16_t gpio_addr;
++    uint8_t gpio_data;
+ 
+     uint8_t sio_index;
+     uint8_t sio_ldn;
+@@ -278,6 +282,7 @@ static void it8613e_reset_registers(IT8613EState *s)
+     uint16_t hwm_base = s->hwm_addr & ~(IT8613E_HWM_EXTENT - 1);
+ 
+     memset(s->sio_global_regs, 0, sizeof(s->sio_global_regs));
++    s->gpio_data = 0;
+     memset(s->sio_ldn_regs, 0, sizeof(s->sio_ldn_regs));
+     memset(s->hwm_regs, 0, sizeof(s->hwm_regs));
+ 
+@@ -373,20 +378,11 @@ static uint64_t it8613e_sio_read(void *opaque, hwaddr addr, unsigned size)
+ 
+ static void it8613e_sio_enter_step(IT8613EState *s, uint8_t val)
+ {
+-    static const uint8_t seq_2e[] = { 0x87, 0x01, 0x55, 0x55 };
+-    static const uint8_t seq_4e[] = { 0x87, 0x01, 0x55, 0xaa };
+-    const uint8_t *seq = s->sio_addr == 0x4e ? seq_4e : seq_2e;
+-
+-    if (val == seq[s->sio_enter_step]) {
+-        s->sio_enter_step++;
+-        if (s->sio_enter_step == 4) {
+-            s->sio_unlocked = true;
+-            s->sio_enter_step = 0;
+-        }
+-        return;
++    s->sio_enter_step = ite_sio_next_step(s->sio_addr, s->sio_enter_step, val);
++    if (s->sio_enter_step == 4) {
++        s->sio_unlocked = true;
++        s->sio_enter_step = 0;
+     }
+-
+-    s->sio_enter_step = val == 0x87 ? 1 : 0;
+ }
+ 
+ static void it8613e_sio_write(void *opaque, hwaddr addr, uint64_t val,
+@@ -821,7 +817,7 @@ static void it8613e_snapshot(Object *obj, Visitor *v, const char *name,
+         qlist_append_str(banks, buf);
+         g_free(buf);
+     }
+-    for (unsigned i = 1; i <= 4; i++) {
++    for (unsigned i = 0; i <= 4; i++) {
+         g_autofree char *key = g_strdup_printf("fan%u-rpm", i + 1);
+         qdict_put_int(inputs, key, s->fan_rpm[i]);
+     }
+@@ -835,6 +831,7 @@ static void it8613e_snapshot(Object *obj, Visitor *v, const char *name,
+     }
+     qdict_put(state, "inputs", inputs);
+     qdict_put(state, "banks", banks);
++    qdict_put_int(state, "gpio-data", s->gpio_data);
+     qdict_put_int(state, "pme-f4", s->sio_ldn_regs[IT8613E_LDN_PME][0xf4]);
+     result = QOBJECT(state);
+     visit_type_any(v, name, &result, errp);
+@@ -887,6 +884,31 @@ static void it8613e_reset(DeviceState *dev)
+     it8613e_reset_registers(s);
+ }
+ 
++static uint64_t gpio_data_read(void *opaque, hwaddr addr, unsigned size)
++{
++    IT8613EState *s = opaque;
++
++    return s->gpio_data;
++}
++
++static void gpio_data_write(void *opaque, hwaddr addr, uint64_t value,
++                            unsigned size)
++{
++    IT8613EState *s = opaque;
++
++    hardware_sample(DEVICE(s)->id, "gpio-data", s->gpio_addr,
++                    s->gpio_data, value, "guest");
++    s->gpio_data = value;
++}
++
++static const MemoryRegionOps gpio_data_ops = {
++    .read = gpio_data_read,
++    .write = gpio_data_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 1,
++};
++
+ static void it8613e_realize(DeviceState *dev, Error **errp)
+ {
+     IT8613EState *s = IT8613E_SUPERIO(dev);
+@@ -904,6 +926,11 @@ static void it8613e_realize(DeviceState *dev, Error **errp)
+ 
+     it8613e_reset_registers(s);
+ 
++    if (s->gpio_addr) {
++        memory_region_init_io(&s->gpio_io, OBJECT(dev), &gpio_data_ops, s,
++                              "it8613e-gpio", 1);
++        isa_register_ioport(isa, &s->gpio_io, s->gpio_addr);
++    }
+     memory_region_init_io(&s->sio_io, OBJECT(dev), &it8613e_sio_ops, s,
+                           "it8613e-sio", 2);
+     isa_register_ioport(isa, &s->sio_io, s->sio_addr);
+@@ -914,11 +941,13 @@ static void it8613e_realize(DeviceState *dev, Error **errp)
+ }
+ 
+ static const Property it8613e_properties[] = {
++    DEFINE_PROP_UINT16("gpio-addr", IT8613EState, gpio_addr, 0),
+     DEFINE_PROP_UINT32("sio-addr", IT8613EState, sio_addr,
+                        IT8613E_DEFAULT_SIO_ADDR),
+     DEFINE_PROP_UINT32("hwm-addr", IT8613EState, hwm_addr,
+                        IT8613E_DEFAULT_HWM_ADDR),
+     DEFINE_PROP_UINT8("pme-f4-default", IT8613EState, pme_f4_default, 0),
++    DEFINE_IT8613E_PROP_UINT32("fan1-rpm", IT8613E_PROP_FAN_RPM, 0, 0),
+     DEFINE_IT8613E_PROP_UINT32("fan2", IT8613E_PROP_FAN_RPM, 1, 1000),
+     DEFINE_IT8613E_PROP_UINT32("fan3", IT8613E_PROP_FAN_RPM, 2, 1200),
+     DEFINE_IT8613E_PROP_UINT32("fan4", IT8613E_PROP_FAN_RPM, 3, 900),
+@@ -967,9 +996,10 @@ static const Property it8613e_properties[] = {
+ 
+ static const VMStateDescription vmstate_it8613e = {
+     .name = "it8613e-superio",
+-    .version_id = 1,
++    .version_id = 2,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
++        VMSTATE_UINT8_V(gpio_data, IT8613EState, 2),
+         VMSTATE_UINT8(sio_index, IT8613EState),
+         VMSTATE_UINT8(sio_ldn, IT8613EState),
+         VMSTATE_UINT8(sio_enter_step, IT8613EState),
+diff --git a/hw/misc/ite-sio.h b/hw/misc/ite-sio.h
+new file mode 100644
+index 0000000000..899179d406
+--- /dev/null
++++ b/hw/misc/ite-sio.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_MISC_ITE_SIO_H
++#define HW_MISC_ITE_SIO_H
++
++/* Both ITE families use port-dependent configuration entry sequences. */
++static inline uint8_t ite_sio_next_step(uint16_t port, uint8_t step,
++                                        uint8_t value)
++{
++    const uint8_t key[] = { 0x87, 1, 0x55, port == 0x4e ? 0xaa : 0x55 };
++
++    return step < ARRAY_SIZE(key) && value == key[step] ? step + 1 :
++           value == key[0];
++}
++
++#endif
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index efe7ac05e2..7519aea20a 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -4,6 +4,7 @@ system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))
+ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
+ system_ss.add(when: 'CONFIG_IT8613E', if_true: files('it8613e.c'))
++system_ss.add(when: 'CONFIG_IT5570', if_true: files('it5570.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
+ system_ss.add(when: 'CONFIG_IOMMU_TESTDEV', if_true: files('iommu-testdev.c'))
+diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_port.c
+index fec18af8c4..3a0d50f5b2 100644
+--- a/hw/pci-bridge/gen_pcie_root_port.c
++++ b/hw/pci-bridge/gen_pcie_root_port.c
+@@ -13,6 +13,7 @@
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
++#include "hw/pci/board-identity.h"
+ #include "hw/pci/msix.h"
+ #include "hw/pci/pcie_port.h"
+ #include "hw/pci-bridge/gen_pcie_root_port.h"
+@@ -67,6 +68,8 @@ static void gen_rp_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
++    board_pci_identity(d, &grp->identity);
++
+     /*
+      * reserving IO space led to worse issues in 6.1, when this hunk was
+      * introduced. (see commit: 211afe5c69b59). Keep this broken for 6.1
+@@ -108,6 +111,10 @@ static const VMStateDescription vmstate_rp_dev = {
+ };
+ 
+ static const Property gen_rp_props[] = {
++    DEFINE_PROP_UINT16("board-vendor", GenPCIERootPort, identity.vendor, 0),
++    DEFINE_PROP_UINT16("board-device", GenPCIERootPort, identity.device,
++                       UINT16_MAX),
++    DEFINE_PROP_UINT8("board-revision", GenPCIERootPort, identity.revision, 0),
+     DEFINE_PROP_UINT32("bus-reserve", GenPCIERootPort,
+                        res_reserve.bus, -1),
+     DEFINE_PROP_SIZE("io-reserve", GenPCIERootPort,
+diff --git a/hw/pci-bridge/xio3130_downstream.c b/hw/pci-bridge/xio3130_downstream.c
+index 0c3fed3053..09351f62c4 100644
+--- a/hw/pci-bridge/xio3130_downstream.c
++++ b/hw/pci-bridge/xio3130_downstream.c
+@@ -25,6 +25,7 @@
+ #include "hw/pci/pcie.h"
+ #include "hw/pci/pcie_port.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/pci/board-identity.h"
+ #include "migration/vmstate.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
+@@ -41,6 +42,11 @@
+ #define XIO3130_EXP_OFFSET              0x90
+ #define XIO3130_AER_OFFSET              0x100
+ 
++typedef struct XIO3130Downstream {
++    PCIESlot parent_obj;
++    BoardPCIIdentity identity;
++} XIO3130Downstream;
++
+ static void xio3130_downstream_write_config(PCIDevice *d, uint32_t address,
+                                          uint32_t val, int len)
+ {
+@@ -69,6 +75,7 @@ static void xio3130_downstream_realize(PCIDevice *d, Error **errp)
+     PCIESlot *s = PCIE_SLOT(d);
+     int rc;
+ 
++    board_pci_identity(d, &((XIO3130Downstream *)d)->identity);
+     pci_bridge_initfn(d, TYPE_PCIE_BUS);
+     pcie_port_init_reg(d);
+ 
+@@ -135,6 +142,10 @@ static void xio3130_downstream_exitfn(PCIDevice *d)
+ }
+ 
+ static const Property xio3130_downstream_props[] = {
++    DEFINE_PROP_UINT16("board-vendor", XIO3130Downstream, identity.vendor, 0),
++    DEFINE_PROP_UINT16("board-device", XIO3130Downstream, identity.device,
++                       UINT16_MAX),
++    DEFINE_PROP_UINT8("board-revision", XIO3130Downstream, identity.revision, 0),
+     DEFINE_PROP_BIT(COMPAT_PROP_PCP, PCIDevice, cap_present,
+                     QEMU_PCIE_SLTCAP_PCP_BITNR, true),
+ };
+@@ -174,6 +185,7 @@ static void xio3130_downstream_class_init(ObjectClass *klass, const void *data)
+ static const TypeInfo xio3130_downstream_info = {
+     .name          = TYPE_XIO3130_DOWNSTREAM,
+     .parent        = TYPE_PCIE_SLOT,
++    .instance_size = sizeof(XIO3130Downstream),
+     .class_init    = xio3130_downstream_class_init,
+     .interfaces = (const InterfaceInfo[]) {
+         { INTERFACE_PCIE_DEVICE },
+diff --git a/hw/rtc/mc146818rtc.c b/hw/rtc/mc146818rtc.c
+index 0ee2148ed4..4391fd70b1 100644
+--- a/hw/rtc/mc146818rtc.c
++++ b/hw/rtc/mc146818rtc.c
+@@ -464,6 +464,10 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
+         s->cmos_index = data & 0x7f;
+     } else {
+         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
++        if (s->cmos_index >= 0x40 && hardware_events_active()) {
++            hardware_sample("rtc", "cmos", s->cmos_index,
++                            s->cmos_data[s->cmos_index], data, "guest");
++        }
+         if (s->alarm_day_at_reg_d &&
+             (s->cmos_index == RTC_SECONDS_ALARM ||
+              s->cmos_index == RTC_MINUTES_ALARM ||
+diff --git a/include/hw/acpi/acpi-defs.h b/include/hw/acpi/acpi-defs.h
+index 2e6e341998..9066c8a6bd 100644
+--- a/include/hw/acpi/acpi-defs.h
++++ b/include/hw/acpi/acpi-defs.h
+@@ -73,6 +73,7 @@ typedef struct AcpiFadtData {
+     uint8_t  int_model;        /* INT_MODEL */
+     uint8_t  acpi_enable_cmd;  /* ACPI_ENABLE */
+     uint8_t  acpi_disable_cmd; /* ACPI_DISABLE */
++    uint8_t  rtc_day_alarm;    /* DAY_ALRM */
+     uint8_t  rtc_century;      /* CENTURY */
+     uint16_t plvl2_lat;        /* P_LVL2_LAT */
+     uint16_t plvl3_lat;        /* P_LVL3_LAT */
+diff --git a/include/hw/i386/pc.h b/include/hw/i386/pc.h
+index 5e9868ab69..4793eaec5c 100644
+--- a/include/hw/i386/pc.h
++++ b/include/hw/i386/pc.h
+@@ -53,7 +53,7 @@ typedef struct PCMachineState {
+     bool default_bus_bypass_iommu;
+     bool fd_bootchk;
+     uint64_t max_fw_size;
+-    uint32_t fygo_gpio_page[64];
++    uint64_t fygo_gpio_page[64];
+     uint16_t fygo_hwm;
+     uint16_t fygo_sio;
+     uint16_t fygo_pm1;
+diff --git a/include/hw/i386/x86.h b/include/hw/i386/x86.h
+index 71fe6b5e12..be724a5338 100644
+--- a/include/hw/i386/x86.h
++++ b/include/hw/i386/x86.h
+@@ -37,6 +37,8 @@ struct X86MachineClass {
+ struct X86MachineState {
+     /*< private >*/
+     MachineState parent;
++    bool coretemp;
++    int cpu_temperature;
+ 
+     /*< public >*/
+ 
+diff --git a/include/hw/pci-bridge/gen_pcie_root_port.h b/include/hw/pci-bridge/gen_pcie_root_port.h
+index 732ea10c62..2fb0c5dd0f 100644
+--- a/include/hw/pci-bridge/gen_pcie_root_port.h
++++ b/include/hw/pci-bridge/gen_pcie_root_port.h
+@@ -13,6 +13,7 @@
+ #define HW_PCI_BRIDGE_GEN_PCIE_ROOT_PORT_H
+ 
+ #include "hw/pci/pcie_port.h"
++#include "hw/pci/board-identity.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_GEN_PCIE_ROOT_PORT                "pcie-root-port"
+@@ -25,6 +26,7 @@ struct GenPCIERootPort {
+ 
+     /* additional resources to reserve */
+     PCIResReserve res_reserve;
++    BoardPCIIdentity identity;
+ };
+ 
+ #endif
+diff --git a/include/hw/pci/board-identity.h b/include/hw/pci/board-identity.h
+new file mode 100644
+index 0000000000..071650519d
+--- /dev/null
++++ b/include/hw/pci/board-identity.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_PCI_BOARD_IDENTITY_H
++#define HW_PCI_BOARD_IDENTITY_H
++
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/pci_device.h"
++
++/* Per instance, never modify the shared PCI class of another board port. */
++typedef struct BoardPCIIdentity {
++    uint16_t vendor;
++    uint16_t device;
++    uint8_t revision;
++} BoardPCIIdentity;
++
++static inline void board_pci_identity(PCIDevice *dev,
++                                      const BoardPCIIdentity *id)
++{
++    if (id->vendor) {
++        pci_config_set_vendor_id(dev->config, id->vendor);
++    }
++    if (id->device == UINT16_MAX) {
++        return;
++    }
++    pci_config_set_device_id(dev->config, id->device);
++    dev->config[PCI_REVISION_ID] = id->revision;
++}
++#endif
+diff --git a/target/i386/cpu-system.c b/target/i386/cpu-system.c
+index c8bbf0cbaf..c4cbcd9a82 100644
+--- a/target/i386/cpu-system.c
++++ b/target/i386/cpu-system.c
+@@ -29,6 +29,34 @@
+ #include "qapi/qapi-commands-machine.h"
+ 
+ #include "cpu-internal.h"
++#include "hw/i386/x86.h"
++
++bool x86_coretemp_enabled(void)
++{
++    return current_machine &&
++        object_dynamic_cast(OBJECT(current_machine), TYPE_X86_MACHINE) &&
++        X86_MACHINE(current_machine)->coretemp;
++}
++
++/* All cores and packages share one external temperature, in whole degrees. */
++bool x86_coretemp_read(X86CPU *cpu, uint32_t msr, uint64_t *value)
++{
++    X86MachineState *x86ms;
++    int delta;
++
++    if (!x86_coretemp_enabled()) {
++        return false;
++    }
++    if (msr == MSR_IA32_TEMPERATURE_TARGET) {
++        *value = X86_CORETEMP_TJMAX << 16;
++        return true;
++    }
++    x86ms = X86_MACHINE(current_machine);
++    delta = X86_CORETEMP_TJMAX - qatomic_read(&x86ms->cpu_temperature);
++    /* Reading valid, 1 degree resolution, distance below TjMax. */
++    *value = BIT(31) | BIT(27) | (delta << 16);
++    return true;
++}
+ 
+ /* Return a QDict containing keys for all properties that can be included
+  * in static expansion of CPU models. All properties set by x86_cpu_load_model()
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 9d126600c0..23173bd507 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -9928,6 +9928,11 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
+      */
+     x86_cpu_hyperv_realize(cpu);
+ 
++#ifndef CONFIG_USER_ONLY
++    if (x86_coretemp_enabled()) {
++        env->cpuid_min_level = MAX(env->cpuid_min_level, 6);
++    }
++#endif
+     x86_cpu_expand_features(cpu, &local_err);
+     if (local_err) {
+         goto out;
+@@ -9979,6 +9984,13 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
+         }
+     }
+ 
++#ifndef CONFIG_USER_ONLY
++    /* Emulated digital thermal sensor and package thermal status. */
++    if (x86_coretemp_enabled()) {
++        env->features[FEAT_6_EAX] |= BIT(0) | BIT(6);
++    }
++#endif
++
+     /* On AMD CPUs, some CPUID[8000_0001].EDX bits must match the bits on
+      * CPUID[1].EDX.
+      */
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index 0b539155c4..59be027768 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -452,6 +452,10 @@ typedef enum X86Seg {
+ #define MSR_IA32_SMBASE                 0x9e
+ #define MSR_SMI_COUNT                   0x34
+ #define MSR_CORE_THREAD_COUNT           0x35
++#define MSR_IA32_THERM_STATUS           0x19c
++#define MSR_IA32_TEMPERATURE_TARGET     0x1a2
++#define MSR_IA32_PACKAGE_THERM_STATUS   0x1b1
++#define X86_CORETEMP_TJMAX              100
+ #define MSR_MTRRcap                     0xfe
+ #define MSR_MTRR_MEM_TYPE_WB            0x06
+ #define MSR_MTRRcap_VCNT                8
+@@ -2684,6 +2688,8 @@ static inline void cpu_x86_load_seg_cache_sipi(X86CPU *cpu,
+ }
+ 
+ uint64_t cpu_x86_get_msr_core_thread_count(X86CPU *cpu);
++bool x86_coretemp_enabled(void);
++bool x86_coretemp_read(X86CPU *cpu, uint32_t msr, uint64_t *value);
+ 
+ int cpu_x86_get_descr_debug(CPUX86State *env, unsigned int selector,
+                             target_ulong *base, unsigned int *limit,
+diff --git a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
+index 9e352882c8..c220467d1a 100644
+--- a/target/i386/kvm/kvm.c
++++ b/target/i386/kvm/kvm.c
+@@ -3558,12 +3558,31 @@ int kvm_arch_init(MachineState *ms, KVMState *s)
+         }
+     }
+ 
++    if (x86_coretemp_enabled() &&
++        !kvm_vm_check_extension(s, KVM_CAP_X86_USER_SPACE_MSR)) {
++        error_report("coretemp requires KVM userspace MSR support");
++        return -ENOTSUP;
++    }
+     if (kvm_vm_check_extension(s, KVM_CAP_X86_USER_SPACE_MSR)) {
+         ret = kvm_vm_enable_userspace_msr(s);
+         if (ret < 0) {
+             return ret;
+         }
+ 
++        if (x86_coretemp_enabled()) {
++            static const uint32_t msrs[] = {
++                MSR_IA32_THERM_STATUS, MSR_IA32_PACKAGE_THERM_STATUS,
++                MSR_IA32_TEMPERATURE_TARGET,
++            };
++
++            for (size_t i = 0; i < ARRAY_SIZE(msrs); i++) {
++                ret = kvm_filter_msr(s, msrs[i], x86_coretemp_read, NULL);
++                if (ret < 0) {
++                    error_report("Cannot install coretemp MSR 0x%x", msrs[i]);
++                    return ret;
++                }
++            }
++        }
+         if (s->msr_energy.enable == true) {
+             ret = kvm_vm_enable_energy_msrs(s);
+             if (ret < 0) {
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index bb79d4e470..6c6d48d20f 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -468,6 +468,13 @@ void helper_rdmsr(CPUX86State *env)
+      case MSR_IA32_UCODE_REV:
+         val = x86_cpu->ucode_rev;
+         break;
++    case MSR_IA32_THERM_STATUS:
++    case MSR_IA32_PACKAGE_THERM_STATUS:
++    case MSR_IA32_TEMPERATURE_TARGET:
++        if (!x86_coretemp_read(x86_cpu, env->regs[R_ECX], &val)) {
++            val = 0;
++        }
++        break;
+     case MSR_CORE_THREAD_COUNT: {
+         val = cpu_x86_get_msr_core_thread_count(x86_cpu);
+         break;
+diff --git a/tests/qtest/board-monitor.py b/tests/qtest/board-monitor.py
+index 32f5af8c9d..1ae6074f87 100644
+--- a/tests/qtest/board-monitor.py
++++ b/tests/qtest/board-monitor.py
+@@ -12,12 +12,15 @@
+ def run(binary, tmp, rtc_only=None):
+     path = str(tmp / 'monitor')
+     args = [binary, '-accel', 'qtest', '-display', 'none', '-nodefaults',
+-            '-machine', 'q35,sata=off,fygo-hwm=2608,fygo-pm1=6144',
++            '-machine', 'q35,sata=off,fygo-hwm=2608,fygo-pm1=6144,coretemp=on',
+             '-rtc', 'base=2026-01-30T12:00:00,clock=vm',
+             '-global', 'mc146818rtc.alarm-day-at-reg-d=on',
+             '-device', 'it8613e-superio,id=sio,hwm-addr=2608,pme-f4-default=128',
+             '-device', 'gpio,id=key,addr=0xfd6d0960,size=2,gpio-mask=2,default=2',
+             '-device', 'gpio,id=led,addr=0xfd6d0970,size=1,gpio-mask=0,write-mask=1',
++            '-device', 'it5570,id=ec,sio-addr=78,mailbox=on',
++            '-device', 'gpio,id=pio,pio=1,addr=0x5100,size=2,gpio-mask=0,'
++                       'write-mask=65535,read-mask=4095,w1c=15,default=65535',
+             '-device', 'pcie-ahci,id=ctl,ports=30',
+             '-device', 'ide-cd,bus=ctl.29,unit=0',
+             '-qtest', 'stdio', '-qtest-log', '/dev/null',
+@@ -60,6 +63,10 @@ def events(after=0, limit=100, **kw):
+         q = sock.makefile('rw')
+         q.readline()
+         qmp('qmp_capabilities')
++        sensor = dict(path='/machine', property='cpu-temperature')
++        props = qmp('qom-list', path='/machine')
++        present = any(p['name'] == sensor['property'] for p in props)
++        assert present == (not rtc_only)
+         if rtc_only:
+             reg(112, 1, 0x25)
+             assert events(device='rtc')['items'][-1]['value'] == 0x25
+@@ -67,6 +74,7 @@ def events(after=0, limit=100, **kw):
+             assert proc.wait(timeout=5) == 0
+             return
+ 
++        assert qmp('qom-get', **sensor) == 40
+         speaker = dict(path='/machine', property='speaker-status')
+         assert qmp('qom-get', **speaker) == {'value': 0, 'completed': 0}
+         for divisor in (1193, 795, 795):
+@@ -81,6 +89,46 @@ def events(after=0, limit=100, **kw):
+         tones = events(device='speaker', kind='beep')['items']
+         assert [(e['previous'], e['value']) for e in tones] == [
+             (0, 1000), (1000, 1500), (1500, 0)]
++        qmp('qom-set', **sensor, value=73)
++        sample = events(device='cpu')['items'][-1]
++        assert (sample['kind'], sample['previous'], sample['value']) == (
++            'temperature', 40, 73)
++        test('outb 0x5100 0x43')
++        assert test('inw 0x5100') == 0xf4c
++        reg(112, 0x6e, 250)
++        reg(112, 0x6f, 0)
++        alarm = qmp('qom-get', path='/machine', property='rtc-alarm')
++        assert base64.b64decode(alarm['extended-cmos'])[46:48] == bytes([250, 0])
++        test('outb 178 126')
++        assert events(device='apm')['items'][-1]['value'] == 126
++        assert [(e['index'], e['value']) for e in events(kind='cmos')['items'][-2:]] == [
++            (0x6e, 250), (0x6f, 0)]
++
++        # IT5570 D2EC and the firmware mailbox share EC memory.
++        for key in (0x87, 1, 0x55, 0xaa):
++            test(f'outb 78 {key}')
++        assert (reg(78, 32), reg(78, 33)) == (0x55, 0x70)
++
++        def ec_read(addr):
++            for index, value in [(0x11, addr >> 8), (0x10, addr & 255)]:
++                reg(78, 0x2e, index)
++                reg(78, 0x2f, value)
++            reg(78, 0x2e, 0x12)
++            return reg(78, 0x2f)
++
++        qmp('qom-set', path='/machine/peripheral/ec',
++            property='fan2-rpm', value=1500)
++        assert (ec_read(0x90f3) << 8 | ec_read(0x90f4)) == 1500
++        assert (ec_read(0x1821) << 8 | ec_read(0x1820)) == 1438
++        assert ec_read(0x1944) == 255
++        for key, value in [(6, 0x91), (7, 0x33), (8, 63)]:
++            reg(0x360, key, value)
++        test('outb 0x6c 2')
++        assert test('inb 0x68') == 0xfa
++        assert ec_read(0x1803) == 63
++        assert get('ec', 'fan2-rpm') == 1500
++        assert base64.b64decode(get('ec', 'registers'))[0x9133] == 63
++
+         test('outw 0x1802 0x400')
+         test('outw 0x1802 0')
+         test('outw 0x1800 0x400')
+@@ -124,6 +172,9 @@ def events(after=0, limit=100, **kw):
+             test(cmd)
+         assert events(kind='duration-ms')['items'][-1]['value'] == 25
+         qmp('system_reset')
++        assert qmp('qom-get', **sensor) == 73
++        assert get('ec', 'fan2-rpm') == 1500
++        assert base64.b64decode(get('ec', 'registers'))[0x1803] == 0
+         assert get('sio', 'hardware-state')['pme-f4'] == 128
+         assert get('sio', 'hardware-state')['inputs']['fan2-rpm'] == 900
+         assert len(events(kind='reset')['items']) >= 2
