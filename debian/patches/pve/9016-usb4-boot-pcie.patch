@@ -1,0 +1,216 @@
+Description: Preserve boot PCIe devices during USB4 OS takeover
+Origin: vendor, QEMU v11.0.3_hw/usb4
+X-QEMU-Base-Commit: bea41a997685f00456d32900c530b6112cf671bc
+X-QEMU-Commit: f2c6b172217823265bded8e7ded2d4d004a030f1
+Forwarded: not-needed
+
+diff --git a/hw/usb4/usb4-fabric-int.h b/hw/usb4/usb4-fabric-int.h
+index e88b44e1b8..3dac70261f 100644
+--- a/hw/usb4/usb4-fabric-int.h
++++ b/hw/usb4/usb4-fabric-int.h
+@@ -318,6 +318,8 @@ typedef struct USB4HPEvent {
+  * PCIe Upstream adapter.
+  */
+ typedef struct USB4TunnelTrack {
++    bool boot_path;
++    bool handing_over;
+     USB4TunnelState state;
+     USB4TunnelState prev;     /* during usb4_fabric_reevaluate() */
+     USB4TunnelReason reason;
+@@ -450,6 +452,7 @@ struct USB4Fabric {
+         uint8_t data[USB4_CTL_MAX_FRAME];
+     } held[16];
+     bool preos_window;                       /* firmware CM still in charge */
++    USB4Timer *handoff_timer;
+ };
+ 
+ /*
+diff --git a/hw/usb4/usb4-fabric.c b/hw/usb4/usb4-fabric.c
+index d2bec3038a..4cea04d348 100644
+--- a/hw/usb4/usb4-fabric.c
++++ b/hw/usb4/usb4-fabric.c
+@@ -607,6 +607,33 @@ static void reevaluate_kind(USB4Fabric *f, bool usb3, USB4TunnelReason why)
+             }
+         }
+         st = usb4_tunnel_evaluate(&in);
++        /*
++         * A software CM can pulse Downstream Port Reset as it takes over
++         * from firmware. Keep the boot PCI function (including bridge bus
++         * numbers) through that one transition. A real cable removal,
++         * changed device or expired handoff always tears the path down.
++         */
++        if (!usb3 && t->boot_path && st == USB4_TUNNEL_DOWN) {
++            USB4Router *parent = r;
++
++            while (parent->up_port && parent->up_port->partner) {
++                USB4Port *p = parent->up_port->partner;
++
++                if (p->dpr) {
++                    t->handing_over = true;
++                    break;
++                }
++                parent = p->router;
++            }
++            t->boot_path = false;
++        }
++        if (t->handing_over) {
++            if (st == USB4_TUNNEL_DOWN && in.device_attached &&
++                t->dev == r->dev) {
++                continue;
++            }
++            t->handing_over = false;
++        }
+         t->prev = t->state;
+         if (st == t->state) {
+             continue;
+@@ -682,6 +709,11 @@ bool usb4_fabric_adapter_up(USB4Router *r, USB4Adapter *a)
+     } else {
+         return false;
+     }
++    /* Keep the boot bridge enumerated, but report Detect until the OS
++     * connection manager has programmed both directions of its new path. */
++    if (c && !usb3 && c->tunnel.handing_over) {
++        return false;
++    }
+     return c && (usb3 ? c->usb3.state : c->tunnel.state) == USB4_TUNNEL_UP;
+ }
+ 
+@@ -1081,6 +1113,17 @@ static uint64_t make_uuid(uint16_t vendor, const uint8_t *seed, size_t len)
+     return ((uint64_t)vendor << 48) | ((h << 4) & 0x0000fffffffffff0ULL);
+ }
+ 
++static void end_boot_handoff(void *opaque)
++{
++    USB4Fabric *f = opaque;
++
++    for (unsigned i = 0; i < f->ndr; i++) {
++        f->dr[i]->tunnel.boot_path = false;
++        f->dr[i]->tunnel.handing_over = false;
++    }
++    usb4_fabric_reevaluate(f, USB4_TUNNEL_REASON_SURPRISE);
++}
++
+ USB4Fabric *usb4_fabric_new(USB4Host *h, const USB4FabricConfig *cfg)
+ {
+     USB4Fabric *f = g_new0(USB4Fabric, 1);
+@@ -1145,6 +1188,7 @@ USB4Fabric *usb4_fabric_new(USB4Host *h, const USB4FabricConfig *cfg)
+     }
+     f->hr = r;
+     f->preos_window = cfg->preos_cm;
++    f->handoff_timer = usb4_timer_new(end_boot_handoff, f);
+     usb4_router_reset(r);
+     trace_usb4_fabric_new(nports, r->vendor_id, r->product_id, r->uuid);
+     return f;
+@@ -1155,6 +1199,7 @@ void usb4_fabric_free(USB4Fabric *f)
+     if (!f) {
+         return;
+     }
++    usb4_timer_free(f->handoff_timer);
+     for (unsigned d = 0; d < f->ndr; d++) {
+         usb4_router_free(f->dr[d]);
+     }
+@@ -1191,6 +1236,11 @@ static void fabric_reset(USB4Fabric *f, bool wakeup)
+      * disconnected; attached devices retrain afterwards.
+      */
+     trace_usb4_fabric_reset();
++    usb4_timer_del(f->handoff_timer);
++    for (unsigned i = 0; i < f->ndr; i++) {
++        f->dr[i]->tunnel.boot_path = false;
++        f->dr[i]->tunnel.handing_over = false;
++    }
+     /*
+      * With an ICM the firmware re-establishes the fabric within the same
+      * reset (ARCHITECTURE.md 4.2b), so tunnels are evaluated once, after
+@@ -1258,6 +1308,14 @@ void usb4_fabric_preos_end(USB4Fabric *f)
+ {
+     if (f && f->preos_window) {
+         f->preos_window = false;
++        for (unsigned i = 0; i < f->ndr; i++) {
++            USB4TunnelTrack *t = &f->dr[i]->tunnel;
++
++            t->boot_path = t->state == USB4_TUNNEL_UP;
++        }
++        /* Userspace authorization may not run until the live OS has
++         * mounted its root filesystem and started its device services. */
++        usb4_timer_mod_ms(f->handoff_timer, 90000);
+         trace_usb4_preos_end();
+     }
+ }
+diff --git a/tests/qtest/usb4-usb3-test.c b/tests/qtest/usb4-usb3-test.c
+index 1e2e90e7dc..8c86e5e617 100644
+--- a/tests/qtest/usb4-usb3-test.c
++++ b/tests/qtest/usb4-usb3-test.c
+@@ -71,6 +71,7 @@
+  * 1, USB3 Gen X Up = 4.
+  */
+ #define H_LANE          1
++#define H_PCIE          6
+ #define H_USB3          8
+ #define D_LANE          1
+ #define D_USB3          4
+@@ -1394,6 +1395,56 @@ static void dock_map(T *t)
+     g_assert_cmphex(cfg_readl(t, 5, 0, 0), ==, 0x000d1b36);    /* xHCI */
+ }
+ 
++static void boot_pcie_reset(bool unplug)
++{
++    T *t = g_new0(T, 1);
++    const char *tp = "/machine/peripheral/tp0";
++    g_autofree char *state = NULL;
++
++    t->img = make_img();
++    t->qts = qtest_init("-machine q35 -nodefaults "
++                        "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off "
++                        "-drive if=none,id=disk0,file=null-co://,format=raw "
++                        "-device usb4-tunnel-port,id=tp0,bus=pcie.0,addr=3,chassis=1 "
++                        "-device usb4-host,id=u4,bus=pcie.0,addr=4,tunnel-port=tp0,"
++                        "preos-cm=on,msix=off,msi=off "
++                        "-device usb4-device,id=enc0,bus=u4.0,port=1,dock=on,"
++                        "drive=disk0,serial=QTDPR");
++    pc_alloc_init(&t->alloc, t->qts, ALLOC_NO_FLAGS);
++    rings_setup(t, 0, NHI_DEVFN);
++    cfg_writel(t, 0, TP_DEVFN, 0x18, 0x00050100);
++    g_assert_cmphex(cfg_readl(t, 1, 0, 0), !=, 0xffffffff);
++    /* PORT_CS_19: reset the downstream port during OS takeover. */
++    wr1(t, 0, CS_ADAPTER, H_LANE, 0x20 + 19, 1);
++    step(t, 50);
++    wr1(t, 0, CS_ADAPTER, H_LANE, 0x20 + 19, 0);
++    settle(t);
++    /* PCI enumeration survives, but the CM must see LTSSM Detect. */
++    g_assert_cmphex(rd1(t, 0, CS_ADAPTER, H_PCIE, 0x10) & (0xfu << 25),
++                    ==, 0);
++    step(t, 35000);
++    g_assert_cmphex(cfg_readl(t, 1, 0, 0), !=, 0xffffffff);
++    if (unplug) {
++        qom_set_bool(t, ENC0, "x-cable", false);
++    } else {
++        step(t, 60000);
++    }
++    step(t, 500);
++    state = qom_get_str(t, tp, "tunnel");
++    g_assert_cmpstr(state, ==, "down");
++    t_stop(t);
++}
++
++static void test_boot_pcie_reset(void)
++{
++    boot_pcie_reset(true);
++}
++
++static void test_boot_pcie_timeout(void)
++{
++    boot_pcie_reset(false);
++}
++
+ /*
+  * q35, tunnel port tp0 on pcie.0 (two for Ice Lake), host at 00:04.0 with
+  * @profile, a TB3 dock (dialect=tb3 dock=on) on port 1 whose usb-drive is
+@@ -1505,6 +1556,8 @@ int main(int argc, char **argv)
+     qtest_add_func("/usb4-usb3/hub", test_hub);
+     qtest_add_func("/usb4-usb3/system-reset", test_system_reset);
+     qtest_add_func("/usb4-usb3/preos", test_preos);
++    qtest_add_func("/usb4-usb3/boot-pcie-reset", test_boot_pcie_reset);
++    qtest_add_func("/usb4-usb3/boot-pcie-timeout", test_boot_pcie_timeout);
+     qtest_add_func("/usb4-usb3/refused", test_refused);
+     qtest_add_func("/usb4-usb3/icm-dock-ar", test_icm_dock_ar);
+     qtest_add_func("/usb4-usb3/icm-dock-icl", test_icm_dock_icl);
