@@ -97,3 +97,5 @@ pve/9014-board-monitor.patch
 pve/9015-board-ec-pcie.patch
 pve/9016-usb4-boot-pcie.patch
 pve/9017-usb4-peer-net.patch
+pve/9018-pcie-slot-identity.patch
+pve/9019-usb4-dock-enumeration.patch
