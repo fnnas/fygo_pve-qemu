@@ -1,0 +1,223 @@
+Description: Configure fixed virtual monitor timing and physical dimensions
+Origin: vendor, QEMU v11.0.3_hw/display
+X-QEMU-Base-Commit: c3c242cf9419e1ab6c71f41a0a4e02ee529586c2
+X-QEMU-Commit: a5c72d9b41977473cf516cf0d83e2a51ab7187e5
+Forwarded: not-needed
+
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index 2cb819675e..81788513aa 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -415,6 +415,18 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     }
+ 
+     generate_timings(&timings, refresh_rate, info->prefx, info->prefy);
++    if (info->fixed_edid) {
++        /* Keep 4K60 in the base block and fit the DTD sync fields. */
++        timings.xfront = 48;
++        timings.xsync = 32;
++        timings.xblank = 160;
++        timings.yfront = 3;
++        timings.ysync = 5;
++        timings.yblank = MAX(12, info->prefy / 32);
++        timings.clock = ((uint64_t)refresh_rate *
++                         (info->prefx + timings.xblank) *
++                         (info->prefy + timings.yblank) + 5000000) / 10000000;
++    }
+     if (info->prefx >= 4096 || info->prefy >= 4096 || timings.clock >= 65536) {
+         large_screen = 1;
+     }
+@@ -514,6 +526,21 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+      */
+ 
+     edid_desc_ranges(desc);
++    if (info->fixed_edid) {
++        /* Avoid contradicting the preferred mode with the default limits. */
++        uint64_t total = (uint64_t)info->prefx + timings.xblank;
++        uint64_t khz = DIV_ROUND_UP(timings.clock * 10, total);
++        uint32_t hz = DIV_ROUND_UP(refresh_rate, 1000);
++
++        if (khz > 255 || hz > 255 || timings.clock > 255000) {
++            edid_desc_dummy(desc);
++        } else {
++            desc[5] = MIN(desc[5], refresh_rate / 1000);
++            desc[6] = MAX(desc[6], hz);
++            desc[7] = MIN(desc[7], khz > 1 ? khz - 1 : 1);
++            desc[8] = MAX(desc[8], khz);
++        }
++    }
+     desc = edid_desc_next(edid, dta, desc);
+ 
+     if (desc && info->name) {
+@@ -534,6 +561,10 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     /* =============== display id extensions =============== */
+ 
+     if (did && large_screen) {
++        if (info->fixed_edid && timings.clock) {
++            /* DisplayID type I encodes pixel clock in 10 kHz units minus 1. */
++            timings.clock--;
++        }
+         qemu_displayid_generate(did, &timings, info->prefx, info->prefy,
+                                 width_mm, height_mm);
+     }
+diff --git a/hw/display/i2c-ddc.c b/hw/display/i2c-ddc.c
+index 1fddc5807a..de844dcee4 100644
+--- a/hw/display/i2c-ddc.c
++++ b/hw/display/i2c-ddc.c
+@@ -78,9 +78,9 @@ static int i2c_ddc_tx(I2CSlave *i2c, uint8_t data)
+     return 0;
+ }
+ 
+-static void i2c_ddc_init(Object *obj)
++static void i2c_ddc_realize(DeviceState *dev, Error **errp)
+ {
+-    I2CDDCState *s = I2CDDC(obj);
++    I2CDDCState *s = I2CDDC(dev);
+ 
+     qemu_edid_generate(s->edid_blob, sizeof(s->edid_blob), &s->edid_info);
+ }
+@@ -105,6 +105,7 @@ static void i2c_ddc_class_init(ObjectClass *oc, const void *data)
+     I2CSlaveClass *isc = I2C_SLAVE_CLASS(oc);
+ 
+     device_class_set_legacy_reset(dc, i2c_ddc_reset);
++    dc->realize = i2c_ddc_realize;
+     dc->vmsd = &vmstate_i2c_ddc;
+     device_class_set_props(dc, i2c_ddc_properties);
+     isc->event = i2c_ddc_event;
+@@ -116,7 +117,6 @@ static const TypeInfo i2c_ddc_info = {
+     .name = TYPE_I2CDDC,
+     .parent = TYPE_I2C_SLAVE,
+     .instance_size = sizeof(I2CDDCState),
+-    .instance_init = i2c_ddc_init,
+     .class_init = i2c_ddc_class_init
+ };
+ 
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index cb76302e2d..6561696e6b 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -60,6 +60,7 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+     size_t output_idx;
+     VirtIOGPUOutputList *node;
+     qemu_edid_info info = {
++        .fixed_edid = !scanout && g->conf.fixed_edid,
+         .width_mm = g->req_state[scanout].width_mm,
+         .height_mm = g->req_state[scanout].height_mm,
+         .prefx = g->req_state[scanout].width,
+@@ -101,7 +102,8 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+ {
+     VirtIOGPUBase *g = opaque;
+ 
+-    if (idx >= g->conf.max_outputs) {
++    /* A fixed primary monitor ignores window resizing by display clients. */
++    if (idx >= g->conf.max_outputs || (!idx && g->conf.fixed_edid)) {
+         return;
+     }
+ 
+@@ -230,6 +232,9 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+ 
+     g->enabled_output_bitmask = 1;
+ 
++    g->req_state[0].width_mm = g->conf.width_mm;
++    g->req_state[0].height_mm = g->conf.height_mm;
++    g->req_state[0].refresh_rate = g->conf.refresh_rate;
+     g->req_state[0].width = g->conf.xres;
+     g->req_state[0].height = g->conf.yres;
+ 
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+index 91c0a428af..3eec48c86f 100644
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -7,6 +7,7 @@ typedef struct qemu_edid_info {
+     const char *vendor; /* http://www.uefi.org/pnp_id_list */
+     const char *name;
+     const char *serial;
++    bool        fixed_edid;
+     uint16_t    width_mm;
+     uint16_t    height_mm;
+     uint32_t    prefx;
+@@ -25,6 +26,9 @@ void qemu_edid_region_io(MemoryRegion *region, Object *owner,
+ uint32_t qemu_edid_dpi_to_mm(uint32_t dpi, uint32_t res);
+ 
+ #define DEFINE_EDID_PROPERTIES(_state, _edid_info)                         \
++    DEFINE_PROP_UINT16("width-mm", _state, _edid_info.width_mm, 0),        \
++    DEFINE_PROP_UINT16("height-mm", _state, _edid_info.height_mm, 0),      \
++    DEFINE_PROP_BOOL("fixed-edid", _state, _edid_info.fixed_edid, false),  \
+     DEFINE_PROP_UINT32("xres", _state, _edid_info.prefx, 0),               \
+     DEFINE_PROP_UINT32("yres", _state, _edid_info.prefy, 0),               \
+     DEFINE_PROP_UINT32("xmax", _state, _edid_info.maxx, 0),                \
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index b9bad27c97..a22b70d08e 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -130,6 +130,10 @@ enum virtio_gpu_base_conf_flags {
+ struct virtio_gpu_base_conf {
+     uint32_t max_outputs;
+     uint32_t flags;
++    bool fixed_edid;
++    uint16_t width_mm;
++    uint16_t height_mm;
++    uint32_t refresh_rate;
+     uint32_t xres;
+     uint32_t yres;
+     uint64_t hostmem;
+@@ -176,6 +180,10 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_VIRTIO_GPU_OUTPUT_LIST("outputs", _state, _conf.outputs), \
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
++    DEFINE_PROP_UINT16("width-mm", _state, _conf.width_mm, 0),             \
++    DEFINE_PROP_UINT16("height-mm", _state, _conf.height_mm, 0),           \
++    DEFINE_PROP_BOOL("fixed-edid", _state, _conf.fixed_edid, false),       \
++    DEFINE_PROP_UINT32("refresh_rate", _state, _conf.refresh_rate, 0), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+     DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
+ 
+diff --git a/tests/qtest/display-vga-test.c b/tests/qtest/display-vga-test.c
+index 75b341a9c6..f4c6806d1f 100644
+--- a/tests/qtest/display-vga-test.c
++++ b/tests/qtest/display-vga-test.c
+@@ -10,6 +10,34 @@
+ #include "qemu/osdep.h"
+ #include "libqtest.h"
+ 
++static void test_fixed_edid(void)
++{
++    QTestState *qts = qtest_init("-machine pc -vga none -device VGA,addr=4,"
++                                "fixed-edid=on,"
++                                "xres=3840,yres=2160,refresh_rate=60000,"
++                                "width-mm=598,height-mm=336");
++    uint8_t edid[128];
++    uint8_t *dtd = edid + 54;
++    uint8_t sum = 0;
++
++    /* Map the standard VGA MMIO window (BAR 2) on 00:04.0. */
++    qtest_outl(qts, 0xcf8, 0x80002018);
++    qtest_outl(qts, 0xcfc, 0xe0000000);
++    qtest_outl(qts, 0xcf8, 0x80002004);
++    qtest_outw(qts, 0xcfc, 2);
++    qtest_memread(qts, 0xe0000000, edid, sizeof(edid));
++    for (size_t i = 0; i < sizeof(edid); i++) {
++        sum += edid[i];
++    }
++    g_assert_cmpuint(sum, ==, 0);
++    g_assert_cmpuint(dtd[0] + (dtd[1] << 8), ==, 53448);
++    g_assert_cmpuint(dtd[2] + ((dtd[4] >> 4) << 8), ==, 3840);
++    g_assert_cmpuint(dtd[5] + ((dtd[7] >> 4) << 8), ==, 2160);
++    g_assert_cmpuint(dtd[12] + ((dtd[14] >> 4) << 8), ==, 598);
++    g_assert_cmpuint(dtd[13] + ((dtd[14] & 15) << 8), ==, 336);
++    qtest_quit(qts);
++}
++
+ static void pci_multihead(void)
+ {
+     QTestState *qts;
+@@ -46,6 +74,9 @@ int main(int argc, char **argv)
+         }
+     }
+ 
++    if (qtest_has_machine("pc") && qtest_has_device("VGA")) {
++        qtest_add_func("/display/pci/fixed-edid", test_fixed_edid);
++    }
+     if (qtest_has_device("secondary-vga")) {
+         qtest_add_func("/display/pci/multihead", pci_multihead);
+     }
