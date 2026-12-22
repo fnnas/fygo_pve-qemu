@@ -1,0 +1,803 @@
+Description: Provide per-device guest storage health and SMART overrides
+Origin: vendor, QEMU v11.0.3_hw/storage-health
+X-QEMU-Base-Commit: c296626b8e7f456319608c6eef67a74f988ebf1b
+X-QEMU-Commit: 14859c8884e06a81e40c5ddba6157dada304edd5
+Forwarded: not-needed
+
+diff --git a/hw/block/meson.build b/hw/block/meson.build
+index d646323b82..8016c2aeb0 100644
+--- a/hw/block/meson.build
++++ b/hw/block/meson.build
+@@ -1,5 +1,6 @@
+ system_ss.add(files(
+   'block.c',
++  'storage-health.c',
+   'cdrom.c',
+   'hd-geometry.c'
+ ))
+diff --git a/hw/block/storage-health.c b/hw/block/storage-health.c
+new file mode 100644
+index 0000000000..d4a21aba8c
+--- /dev/null
++++ b/hw/block/storage-health.c
+@@ -0,0 +1,181 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Per-device overrides. The same string is used at realize and by qom-set. */
++#include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/cutils.h"
++#include "qemu/bswap.h"
++
++static const uint8_t smart_attributes[][12] = {
++    /* id,  flags, hflags, val, wrst, raw (6 bytes), threshold */
++    /* raw read error rate*/
++    { 0x01, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06},
++    /* spin up */
++    { 0x03, 0x03, 0x00, 0x64, 0x64, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
++    /* start stop count */
++    { 0x04, 0x02, 0x00, 0x64, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14},
++    /* remapped sectors */
++    { 0x05, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24},
++    /* power on hours */
++    { 0x09, 0x03, 0x00, 0x64, 0x64, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
++    /* power cycle count */
++    { 0x0c, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
++    /* airflow-temperature-celsius */
++    { 190,  0x03, 0x00, 0x45, 0x45, 0x1f, 0x00, 0x1f, 0x1f, 0x00, 0x00, 0x32},
++};
++
++struct StorageHealth {
++    char *spec;
++    GHashTable *values;
++    uint8_t attrs[30][12];
++    unsigned count;
++};
++
++static void health_read(Object *obj, Visitor *v, const char *name,
++                        void *opaque, Error **errp);
++
++StorageHealth *storage_health(Object *obj)
++{
++    ObjectProperty *p = obj ? object_property_find(obj, "storage-health") : NULL;
++    StorageHealth *h = p && p->get == health_read ? p->opaque : NULL;
++
++    return h && h->spec ? h : NULL;
++}
++
++uint64_t health_get(StorageHealth *h, const char *key, uint64_t fallback)
++{
++    uint64_t *v = h ? g_hash_table_lookup(h->values, key) : NULL;
++
++    return v ? *v : fallback;
++}
++
++static void health_clear(StorageHealth *h)
++{
++    g_free(h->spec);
++    g_clear_pointer(&h->values, g_hash_table_unref);
++}
++
++static void health_release(Object *obj, const char *name, void *opaque)
++{
++    health_clear(opaque);
++    g_free(opaque);
++}
++
++static void health_read(Object *obj, Visitor *v, const char *name,
++                        void *opaque, Error **errp)
++{
++    StorageHealth *h = opaque;
++    char empty[] = "";
++    char *str = h->spec ?: empty;
++
++    visit_type_str(v, name, &str, errp);
++}
++
++/* a:id:flags:value:worst:threshold:raw. Replace the table as a unit. */
++static bool health_attr(StorageHealth *h, char **parts)
++{
++    static const uint64_t max[] = { 254, 65535, 255, 255, 255, 0xffffffffffff };
++    uint64_t v[6];
++    uint8_t *row;
++
++    if (h->count >= 30 || g_strv_length(parts) != 6) {
++        return false;
++    }
++    for (int i = 0; i < 6; i++) {
++        if (qemu_strtou64(parts[i], NULL, 10, &v[i]) || v[i] > max[i]) {
++            return false;
++        }
++    }
++    if (!v[0]) {
++        return false;
++    }
++    for (int i = 0; i < h->count; i++) {
++        if (h->attrs[i][0] == v[0]) {
++            return false;
++        }
++    }
++    row = h->attrs[h->count++];
++    row[0] = v[0];
++    stw_le_p(row + 1, v[1]);
++    row[3] = v[2];
++    row[4] = v[3];
++    for (int i = 0; i < 6; i++) {
++        row[5 + i] = v[5] >> (8 * i);
++    }
++    row[11] = v[4];
++    return true;
++}
++
++static void health_write(Object *obj, Visitor *v, const char *name,
++                         void *opaque, Error **errp)
++{
++    StorageHealth *h = opaque;
++    StorageHealth next = { 0 };
++    g_auto(GStrv) entries = NULL;
++
++    if (!visit_type_str(v, name, &next.spec, errp)) {
++        return;
++    }
++    if (!*next.spec) {
++        g_clear_pointer(&next.spec, g_free);
++    } else {
++        if (strlen(next.spec) > 8192) {
++            goto invalid;
++        }
++        entries = g_strsplit(next.spec, ";", -1);
++        next.values = g_hash_table_new_full(g_str_hash, g_str_equal,
++                                            g_free, g_free);
++        for (int i = 0; entries[i]; i++) {
++            g_auto(GStrv) parts = g_strsplit(entries[i], ":", 8);
++            uint64_t val;
++
++            if (!parts[0] || !parts[1]) {
++                goto invalid;
++            }
++            if (!strcmp(parts[0], "a")) {
++                if (!health_attr(&next, parts + 1)) {
++                    goto invalid;
++                }
++            } else {
++                if (parts[2] || qemu_strtou64(parts[1], NULL, 10, &val) ||
++                    g_hash_table_contains(next.values, parts[0])) {
++                    goto invalid;
++                }
++                g_hash_table_insert(next.values, g_strdup(parts[0]),
++                                    g_memdup2(&val, sizeof(val)));
++            }
++        }
++    }
++    health_clear(h);
++    *h = next;
++    return;
++invalid:
++    health_clear(&next);
++    error_setg(errp, "Invalid storage health profile");
++}
++
++void storage_health_init(Object *obj)
++{
++    object_property_add(obj, "storage-health", "str", health_read,
++                        health_write, health_release, g_new0(StorageHealth, 1));
++}
++
++void health_ata(StorageHealth *h, uint8_t *buf, bool thresholds)
++{
++    bool custom = h && (h->count || health_get(h, "table", 0));
++    int count = custom ? h->count : ARRAY_SIZE(smart_attributes);
++
++    buf[0] = 1;
++    for (int i = 0; i < count; i++) {
++        const uint8_t *row = custom ? h->attrs[i] : smart_attributes[i];
++        uint8_t *out = buf + 2 + 12 * i;
++
++        if (thresholds) {
++            out[0] = row[0];
++            out[1] = row[11];
++        } else {
++            memcpy(out, row, 11);
++        }
++    }
++}
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index f78b00220b..5aeb4b261b 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
+ #include "hw/core/irq.h"
+ #include "hw/isa/isa.h"
+ #include "migration/vmstate.h"
+@@ -46,24 +47,6 @@
+ 
+ /* These values were based on a Seagate ST3500418AS but have been modified
+    to make more sense in QEMU */
+-static const int smart_attributes[][12] = {
+-    /* id,  flags, hflags, val, wrst, raw (6 bytes), threshold */
+-    /* raw read error rate*/
+-    { 0x01, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06},
+-    /* spin up */
+-    { 0x03, 0x03, 0x00, 0x64, 0x64, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+-    /* start stop count */
+-    { 0x04, 0x02, 0x00, 0x64, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14},
+-    /* remapped sectors */
+-    { 0x05, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24},
+-    /* power on hours */
+-    { 0x09, 0x03, 0x00, 0x64, 0x64, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+-    /* power cycle count */
+-    { 0x0c, 0x03, 0x00, 0x64, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+-    /* airflow-temperature-celsius */
+-    { 190,  0x03, 0x00, 0x45, 0x45, 0x1f, 0x00, 0x1f, 0x1f, 0x00, 0x00, 0x32},
+-};
+-
+ const char *IDE_DMA_CMD_lookup[IDE_DMA__COUNT] = {
+     [IDE_DMA_READ] = "DMA READ",
+     [IDE_DMA_WRITE] = "DMA WRITE",
+@@ -1892,6 +1875,8 @@ static bool cmd_ibm_sense_condition(IDEState *s, uint8_t cmd)
+ 
+ static bool cmd_smart(IDEState *s, uint8_t cmd)
+ {
++    IDEDevice *dev = s->unit ? s->bus->slave : s->bus->master;
++    StorageHealth *h = storage_health(OBJECT(dev));
+     int n;
+ 
+     if (s->hcyl != 0xc2 || s->lcyl != 0x4f) {
+@@ -1925,7 +1910,7 @@ static bool cmd_smart(IDEState *s, uint8_t cmd)
+         return true;
+ 
+     case SMART_STATUS:
+-        if (!s->smart_errors) {
++        if (!health_get(h, "failed", s->smart_errors)) {
+             s->hcyl = 0xc2;
+             s->lcyl = 0x4f;
+         } else {
+@@ -1936,12 +1921,7 @@ static bool cmd_smart(IDEState *s, uint8_t cmd)
+ 
+     case SMART_READ_THRESH:
+         memset(s->io_buffer, 0, 0x200);
+-        s->io_buffer[0] = 0x01; /* smart struct version */
+-
+-        for (n = 0; n < ARRAY_SIZE(smart_attributes); n++) {
+-            s->io_buffer[2 + 0 + (n * 12)] = smart_attributes[n][0];
+-            s->io_buffer[2 + 1 + (n * 12)] = smart_attributes[n][11];
+-        }
++        health_ata(h, s->io_buffer, true);
+ 
+         /* checksum */
+         for (n = 0; n < 511; n++) {
+@@ -1956,14 +1936,7 @@ static bool cmd_smart(IDEState *s, uint8_t cmd)
+ 
+     case SMART_READ_DATA:
+         memset(s->io_buffer, 0, 0x200);
+-        s->io_buffer[0] = 0x01; /* smart struct version */
+-
+-        for (n = 0; n < ARRAY_SIZE(smart_attributes); n++) {
+-            int i;
+-            for (i = 0; i < 11; i++) {
+-                s->io_buffer[2 + i + (n * 12)] = smart_attributes[n][i];
+-            }
+-        }
++        health_ata(h, s->io_buffer, false);
+ 
+         s->io_buffer[362] = 0x02 | (s->smart_autosave ? 0x80 : 0x00);
+         if (s->smart_selftest_count == 0) {
+diff --git a/hw/ide/ide-dev.c b/hw/ide/ide-dev.c
+index a32461658a..846d6bf673 100644
+--- a/hw/ide/ide-dev.c
++++ b/hw/ide/ide-dev.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-types-block.h"
+ #include "qemu/error-report.h"
+@@ -251,6 +252,7 @@ static const TypeInfo ide_hd_info = {
+     .name          = "ide-hd",
+     .parent        = TYPE_IDE_DEVICE,
+     .instance_size = sizeof(IDEDrive),
++    .instance_init = storage_health_init,
+     .class_init    = ide_hd_class_init,
+ };
+ 
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index ab3f6f080f..82b921c6f2 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -197,6 +197,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/bitops.h"
++#include "hw/block/storage-health.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+@@ -5246,6 +5247,8 @@ static uint16_t nvme_smart_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
+     uint32_t nsid = le32_to_cpu(req->cmd.nsid);
+     struct nvme_stats stats = { 0 };
+     NvmeSmartLog smart = { 0 };
++    StorageHealth *h = storage_health(n->health_source ?
++        object_resolve_path(n->health_source, NULL) : OBJECT(n));
+     uint32_t trans_len;
+     NvmeNamespace *ns;
+     time_t current_ms;
+@@ -5294,6 +5297,33 @@ static uint16_t nvme_smart_info(NvmeCtrl *n, uint8_t rae, uint32_t buf_len,
+     current_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+     smart.power_on_hours[0] =
+         cpu_to_le64((((current_ms - n->starttime_ms) / 1000) / 60) / 60);
++    if (h) {
++        smart.critical_warning = health_get(h, "warning", smart.critical_warning);
++        smart.temperature = cpu_to_le16(health_get(h, "kelvin", n->temperature));
++        smart.available_spare = health_get(h, "spare", 0);
++        smart.available_spare_threshold = health_get(h, "threshold", 0);
++        smart.percentage_used = health_get(h, "used", 0);
++        smart.data_units_read[0] = cpu_to_le64(health_get(h, "read",
++            le64_to_cpu(smart.data_units_read[0])));
++        smart.data_units_written[0] = cpu_to_le64(health_get(h, "written",
++            le64_to_cpu(smart.data_units_written[0])));
++        smart.host_read_commands[0] = cpu_to_le64(health_get(h, "reads",
++            le64_to_cpu(smart.host_read_commands[0])));
++        smart.host_write_commands[0] = cpu_to_le64(health_get(h, "writes",
++            le64_to_cpu(smart.host_write_commands[0])));
++        smart.controller_busy_time[0] = cpu_to_le64(health_get(h, "busy",
++            le64_to_cpu(smart.controller_busy_time[0])));
++        smart.power_cycles[0] = cpu_to_le64(health_get(h, "cycles",
++            le64_to_cpu(smart.power_cycles[0])));
++        smart.power_on_hours[0] = cpu_to_le64(health_get(h, "hours",
++            le64_to_cpu(smart.power_on_hours[0])));
++        smart.unsafe_shutdowns[0] = cpu_to_le64(health_get(h, "unsafe",
++            le64_to_cpu(smart.unsafe_shutdowns[0])));
++        smart.media_errors[0] = cpu_to_le64(health_get(h, "errors",
++            le64_to_cpu(smart.media_errors[0])));
++        smart.number_of_error_log_entries[0] = cpu_to_le64(health_get(h, "entries",
++            le64_to_cpu(smart.number_of_error_log_entries[0])));
++    }
+ 
+     if (!rae) {
+         nvme_clear_events(n, NVME_AER_TYPE_SMART);
+@@ -10263,6 +10293,7 @@ static void nvme_exit(PCIDevice *pci_dev)
+ }
+ 
+ static const Property nvme_props[] = {
++    DEFINE_PROP_STRING("x-health-source", NvmeCtrl, health_source),
+     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
+     DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
+                      HostMemoryBackend *),
+@@ -11132,6 +11163,8 @@ static void nvme_instance_init(Object *obj)
+ {
+     NvmeCtrl *n = NVME(obj);
+ 
++    storage_health_init(obj);
++
+     device_add_bootindex_property(obj, &n->namespace.blkconf.bootindex,
+                                   "bootindex", "/namespace@1,0",
+                                   DEVICE(obj));
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index 63119c97f7..9aeea200b3 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -625,6 +625,7 @@ typedef struct NvmeCtrl {
+     uint64_t    timestamp_set_qemu_clock_ms;    /* QEMU clock time */
+     uint64_t    starttime_ms;
+     uint16_t    temperature;
++    char        *health_source;
+     uint8_t     smart_critical_warning;
+     uint32_t    conf_msix_qsize;
+     uint32_t    conf_ioqpairs;
+diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
+index 5ba5b46c4f..7068072f86 100644
+--- a/hw/scsi/scsi-disk.c
++++ b/hw/scsi/scsi-disk.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+@@ -657,6 +658,152 @@ static uint8_t *scsi_get_buf(SCSIRequest *req)
+     return (uint8_t *)r->iov.iov_base;
+ }
+ 
++static StorageHealth *scsi_health(SCSIDiskState *s)
++{
++    BusState *bus = qdev_get_parent_bus(DEVICE(s));
++    StorageHealth *h = storage_health(OBJECT(s));
++
++    if (!h && bus && bus->parent) {
++        h = storage_health(OBJECT(bus->parent));
++    }
++    return h;
++}
++
++static int health_log(StorageHealth *h, uint8_t page, uint8_t *buf)
++{
++    uint8_t *p = buf + 4;
++    uint8_t temp = health_get(h, "temp", 0xff);
++    int len;
++
++    buf[0] = page;
++    switch (page) {
++    case 0:
++        memcpy(p, (uint8_t[]) { 0, 2, 3, 0xd, 0xe, 0x2f }, 6);
++        len = 6;
++        if (health_get(h, "rpm", 0) == 1) {
++            p[len++] = 0x11;
++        } else if (health_get(h, "used", 256) <= 255) {
++            p[len++] = 0x30; /* Vendor-specific HDD lifetime */
++        }
++        break;
++    case 2:
++    case 3:
++        p[1] = 6; /* Total uncorrected errors */
++        p[3] = 8;
++        stq_be_p(p + 4, health_get(h, page == 2 ? "writeErrors" : "readErrors", 0));
++        len = 12;
++        break;
++    case 0xd:
++        p[3] = 2;
++        p[5] = temp;
++        len = 6;
++        break;
++    case 0xe:
++        p[1] = 4;
++        p[3] = 4;
++        stl_be_p(p + 4, health_get(h, "starts", 0));
++        p[9] = 6;
++        p[11] = 4;
++        stl_be_p(p + 12, health_get(h, "loads", 0));
++        len = 16;
++        break;
++    case 0x11:
++    case 0x30:
++        if ((page == 0x11) != (health_get(h, "rpm", 0) == 1) ||
++            (page == 0x30 && health_get(h, "used", 256) > 255)) {
++            return -1;
++        }
++        p[3] = 4;
++        p[1] = 1; /* Percentage used endurance indicator */
++        p[7] = health_get(h, "used", 0);
++        len = 8;
++        break;
++    case 0x2f:
++        p[3] = 3;
++        p[4] = health_get(h, "failed", 0) ? 0x5d : 0;
++        p[6] = temp;
++        len = 7;
++        break;
++    default:
++        return -1;
++    }
++    stw_be_p(buf + 2, len);
++    return len + 4;
++}
++
++/* Read-only SAT bridge. Never forward guest CDBs to the host device. */
++static void sat_string(uint8_t *dst, const char *src, size_t len)
++{
++    strpadcpy((char *)dst, len, src, ' ');
++    for (size_t i = 0; i < len; i += 2) {
++        uint8_t tmp = dst[i];
++        dst[i] = dst[i + 1];
++        dst[i + 1] = tmp;
++    }
++}
++
++static int sat_health(SCSIDiskState *s, SCSIRequest *req, uint8_t *buf,
++                      StorageHealth *h)
++{
++    uint8_t *cdb = req->cmd.buf;
++    bool wide = cdb[0] == ATA_PASSTHROUGH_16;
++    uint8_t cmd = cdb[wide ? 14 : 9];
++    uint8_t feature = cdb[wide ? 4 : 3];
++    uint64_t sectors;
++
++    if (health_get(h, "sat", 0) != 1 || req->cmd.mode == SCSI_XFER_TO_DEV) {
++        return -1;
++    }
++    if (cmd == 0xec) {
++        blk_get_geometry(s->qdev.conf.blk, &sectors);
++        stw_le_p(buf, 0x0040);
++        sat_string(buf + 20, s->serial ?: "QEMU", 20);
++        sat_string(buf + 46, "1.0", 8);
++        sat_string(buf + 54, s->product, 40);
++        stw_le_p(buf + 98, 0x200);
++        stl_le_p(buf + 120, MIN(sectors, 0xfffffff));
++        stw_le_p(buf + 160, 0x7e0);
++        stw_le_p(buf + 164, 1);
++        stw_le_p(buf + 166, 0x4400);
++        stw_le_p(buf + 170, 1);
++        stw_le_p(buf + 172, 0x400);
++        stw_le_p(buf + 174, 0x4000);
++        stq_le_p(buf + 200, sectors);
++        stw_le_p(buf + 434, health_get(h, "rpm", 0));
++        return 512;
++    }
++    if (cmd != 0xb0) {
++        return -1;
++    }
++    if (feature == 0xda) {
++        bool failed = health_get(h, "failed", 0);
++
++        if (cdb[2] & 0x20) {
++            /* SAT-2 fixed sense fits USB BOT's 18-byte REQUEST SENSE. */
++            uint8_t sense[18] = { 0xf0, 0, 1, 0, 0x50, 0, 0, 10, 0, 0,
++                                  failed ? 0xf4 : 0x4f, failed ? 0x2c : 0xc2,
++                                  0, 0x1d };
++
++            memcpy(req->sense, sense, sizeof(sense));
++            req->sense_len = sizeof(sense);
++            scsi_req_complete(req, CHECK_CONDITION);
++            return 0;
++        }
++        return 1;
++    }
++    if (feature != 0xd0 && feature != 0xd1) {
++        return -1;
++    }
++    health_ata(h, buf, feature == 0xd1);
++    if (feature == 0xd0) {
++        buf[368] = 3;
++    }
++    for (int i = 0; i < 511; i++) {
++        buf[511] -= buf[i];
++    }
++    return 512;
++}
++
+ static int scsi_disk_emulate_vpd_page(SCSIRequest *req, uint8_t *outbuf)
+ {
+     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+@@ -787,8 +934,7 @@ static int scsi_disk_emulate_vpd_page(SCSIRequest *req, uint8_t *outbuf)
+     case 0xb1: /* block device characteristics */
+     {
+         buflen = 0x40;
+-        outbuf[4] = (s->rotation_rate >> 8) & 0xff;
+-        outbuf[5] = s->rotation_rate & 0xff;
++        stw_be_p(outbuf + 4, health_get(scsi_health(s), "rpm", s->rotation_rate));
+         outbuf[6] = 0; /* PRODUCT TYPE */
+         outbuf[7] = 0; /* WABEREQ | WACEREQ | NOMINAL FORM FACTOR */
+         outbuf[8] = 0; /* VBULS */
+@@ -1144,6 +1290,13 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
+     uint8_t *p = *p_outbuf + 2;
+     int length;
+ 
++    if (page == 0x1c && scsi_health(s)) {
++        (*p_outbuf)[0] = page;
++        (*p_outbuf)[1] = 10;
++        p[1] = page_control == 1 ? 0 : 6;
++        *p_outbuf += 12;
++        return 12;
++    }
+     assert(page < ARRAY_SIZE(mode_sense_valid));
+     if ((mode_sense_valid[page] & (1 << s->qdev.type)) == 0) {
+         return -1;
+@@ -2064,6 +2217,22 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
+     case TEST_UNIT_READY:
+         assert(blk_is_available(s->qdev.conf.blk));
+         break;
++    case LOG_SENSE:
++        if (!scsi_health(s) || buf[3] ||
++            health_log(scsi_health(s), buf[2] & 0x3f, outbuf) < 0) {
++            goto illegal_request;
++        }
++        break;
++    case ATA_PASSTHROUGH_12:
++    case ATA_PASSTHROUGH_16:
++        buflen = sat_health(s, req, outbuf, scsi_health(s));
++        if (buflen < 0) {
++            goto illegal_request;
++        }
++        if (buflen == 0) {
++            return 0;
++        }
++        break;
+     case INQUIRY:
+         buflen = scsi_disk_emulate_inquiry(req, outbuf);
+         if (buflen < 0) {
+@@ -3325,6 +3494,7 @@ static void scsi_hd_class_initfn(ObjectClass *klass, const void *data)
+ static const TypeInfo scsi_hd_info = {
+     .name          = "scsi-hd",
+     .parent        = TYPE_SCSI_DISK_BASE,
++    .instance_init = storage_health_init,
+     .class_init    = scsi_hd_class_initfn,
+ };
+ 
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 00224ffc07..025ea51f4b 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -33,6 +33,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
+ #include "qemu/units.h"
+ #include "qemu/cutils.h"
+ #include "qemu/bswap.h"
+@@ -1911,6 +1912,13 @@ static sd_rsp_type_t emmc_cmd_SEND_EXT_CSD(SDState *sd, SDRequest req)
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+ 
++    /* Linux reads the lifetime fields starting at EXT_CSD revision 7. */
++    StorageHealth *h = storage_health(OBJECT(sd));
++
++    sd->ext_csd[EXT_CSD_REV] = h ? 7 : 5;
++    sd->ext_csd[267] = health_get(h, "eol", 0);
++    sd->ext_csd[268] = health_get(h, "lifeA", 0);
++    sd->ext_csd[269] = health_get(h, "lifeB", 0);
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+                                  sd->ext_csd, sizeof(sd->ext_csd));
+ }
+@@ -3363,6 +3371,7 @@ static const TypeInfo sd_types[] = {
+     {
+         .name           = TYPE_EMMC,
+         .parent         = TYPE_SDMMC_COMMON,
++        .instance_init = storage_health_init,
+         .class_init     = emmc_class_init,
+     },
+ };
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 04816b15fc..009f3b795c 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -346,6 +346,13 @@ static void sdhci_send_command(SDHCIState *s)
+     request.cmd = s->cmdreg >> 8;
+     request.arg = s->argument;
+ 
++    /* In v3 Auto CMD23 mode the SDMA address register holds Argument 2. */
++    if ((s->trnmod & (SDHC_TRNS_ACMD12 | SDHC_TRNS_ACMD23)) == SDHC_TRNS_ACMD23 &&
++        (request.cmd == 18 || request.cmd == 25)) {
++        SDRequest count = { .cmd = 23, .arg = s->sdmasysad };
++
++        sdbus_do_command(&s->sdbus, &count, response, sizeof(response));
++    }
+     trace_sdhci_send_command(request.cmd, request.arg);
+     rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
+ 
+@@ -1244,7 +1251,8 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+             mask |= 0xffff;
+         }
+ 
+-        MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
++        MASKED_WRITE(s->trnmod, mask, value & (SDHC_TRNMOD_MASK |
++                     (s->sd_spec_version >= 3 ? SDHC_TRNS_ACMD23 : 0)));
+         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
+ 
+         /* Writing to the upper byte of CMDREG triggers SD command generation */
+diff --git a/hw/usb/dev-storage-classic.c b/hw/usb/dev-storage-classic.c
+index 90d1f4e766..a54f506f36 100644
+--- a/hw/usb/dev-storage-classic.c
++++ b/hw/usb/dev-storage-classic.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
+ #include "hw/usb/usb.h"
+@@ -141,6 +142,7 @@ out:
+ 
+ static void usb_msd_instance_init(Object *obj)
+ {
++    storage_health_init(obj);
+     object_property_add(obj, "bootindex", "int32",
+                         usb_msd_get_bootindex,
+                         usb_msd_set_bootindex, NULL, NULL);
+diff --git a/hw/usb4/usb4-device.c b/hw/usb4/usb4-device.c
+index 559b45bd67..570f7be356 100644
+--- a/hw/usb4/usb4-device.c
++++ b/hw/usb4/usb4-device.c
+@@ -45,6 +45,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/block/storage-health.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+ #include "qemu/module.h"
+@@ -821,6 +822,7 @@ static const TypeInfo usb4_device_types[] = {
+         .name = TYPE_USB4_DEVICE,
+         .parent = TYPE_DEVICE,
+         .instance_size = sizeof(USB4Device),
++        .instance_init = storage_health_init,
+         .class_init = usb4_device_class_init,
+     },
+ };
+diff --git a/hw/usb4/usb4-tunnel-slot.c b/hw/usb4/usb4-tunnel-slot.c
+index e7a26f104e..3843df45b5 100644
+--- a/hw/usb4/usb4-tunnel-slot.c
++++ b/hw/usb4/usb4-tunnel-slot.c
+@@ -635,6 +635,9 @@ static bool ts_set_nvme_identity(USB4TunnelSlot *ts, DeviceState *nvme,
+     return object_property_set_str(obj, "serial",
+                                    serial && *serial ? serial : "USB4EMU0001",
+                                    errp) &&
++           (!ts->up_dev_path ||
++            object_property_set_str(obj, "x-health-source",
++                                    ts->up_dev_path, errp)) &&
+            (!ts->up_nvme_model ||
+             object_property_set_str(obj, "model", ts->up_nvme_model, errp)) &&
+            (!ts->up_nvme_firmware ||
+diff --git a/include/hw/block/storage-health.h b/include/hw/block/storage-health.h
+new file mode 100644
+index 0000000000..37c2cd93c7
+--- /dev/null
++++ b/include/hw/block/storage-health.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_STORAGE_HEALTH_H
++#define HW_STORAGE_HEALTH_H
++
++#include "qom/object.h"
++
++typedef struct StorageHealth StorageHealth;
++
++void storage_health_init(Object *obj);
++StorageHealth *storage_health(Object *obj);
++uint64_t health_get(StorageHealth *h, const char *key, uint64_t fallback);
++void health_ata(StorageHealth *h, uint8_t *buf, bool thresholds);
++
++#endif
+diff --git a/tests/qtest/ide-test.c b/tests/qtest/ide-test.c
+index 721e78170b..19dcac93b7 100644
+--- a/tests/qtest/ide-test.c
++++ b/tests/qtest/ide-test.c
+@@ -691,6 +691,41 @@ static void test_specify(void)
+     free_pci_device(dev);
+ }
+ 
++static void test_health(void)
++{
++    QTestState *qts = ide_test_start(
++        "-drive file=%s,if=none,id=d,format=raw "
++        "-device ide-hd,bus=ide.0,unit=0,id=health,drive=d,storage-health=a:5:3:94:90:12:123",
++        tmp_path[0]);
++    QPCIBar dma, bar;
++    QPCIDevice *dev = get_pci_device(qts, &dma, &bar);
++
++    for (int i = 0; i < 3; i++) {
++        uint8_t page[512], sum = 0;
++
++        if (i == 2) {
++            qtest_qmp_assert_success(qts,
++                "{'execute':'qom-set','arguments':{'path':'health',"
++                "'property':'storage-health','value':'a:9:2:98:91:0:456'}}");
++        }
++        qpci_io_writeb(dev, bar, reg_device, 0);
++        qpci_io_writeb(dev, bar, reg_lba_middle, 0x4f);
++        qpci_io_writeb(dev, bar, reg_lba_high, 0xc2);
++        qpci_io_writeb(dev, bar, reg_feature, i == 1 ? 0xd1 : 0xd0);
++        qpci_io_writeb(dev, bar, reg_command, 0xb0);
++        assert_bit_set(qpci_io_readb(dev, bar, reg_status), DRQ);
++        for (int j = 0; j < 512; j += 2) {
++            stw_le_p(page + j, qpci_io_readw(dev, bar, reg_data));
++            sum += page[j] + page[j + 1];
++        }
++        g_assert_cmpuint(sum, ==, 0);
++        g_assert_cmpuint(page[2], ==, i == 2 ? 9 : 5);
++        g_assert_cmpuint(lduw_le_p(page + (i == 1 ? 3 : 7)), ==,
++                         i == 1 ? 12 : (i == 2 ? 456 : 123));
++    }
++    ide_test_quit(qts);
++}
++
+ static void test_identify(void)
+ {
+     QTestState *qts;
+@@ -1211,6 +1246,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/ide/read_native", test_specify);
+ 
+     qtest_add_func("/ide/identify", test_identify);
++    qtest_add_func("/ide/health", test_health);
+ 
+     qtest_add_func("/ide/diagnostic", test_diagnostic);
+ 
