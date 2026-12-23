@@ -101,3 +101,16 @@ pve/9018-pcie-slot-identity.patch
 pve/9019-usb4-dock-enumeration.patch
 pve/9020-fixed-monitor.patch
 pve/9021-storage-health.patch
+pve/9022-usb4-dock-pcie.patch
+pve/9024-usb4-link-control.patch
+pve/9025-usb4-display-budget.patch
+pve/9026-usb4-peer-budget.patch
+pve/9027-usb4-retimer.patch
+pve/9028-usb4-dp-tunnel.patch
+pve/9029-usb4-route-budget.patch
+pve/9030-usb4-resume.patch
+pve/9031-usb4-port-state.patch
+pve/9032-usb4-link-power.patch
+pve/9033-usb4-nhi-identity.patch
+pve/9034-usb4-peer-width-handoff.patch
+pve/9035-usb4-display-mode.patch
