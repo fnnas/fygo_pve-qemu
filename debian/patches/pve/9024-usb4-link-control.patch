@@ -1,0 +1,331 @@
+Description: Configure Thunderbolt link modes and observe runtime transitions
+Origin: vendor, QEMU v11.0.3_hw/usb4
+X-QEMU-Base-Commit: 828aa5949ad577495992ba6fadf23ea29f287d73
+X-QEMU-Commit: 9ef35a491824e0e1a9895360fd446312cf86287d
+Forwarded: not-needed
+
+diff --git a/hw/usb4/usb4-fabric-int.h b/hw/usb4/usb4-fabric-int.h
+index 3dac70261f..bb91546afd 100644
+--- a/hw/usb4/usb4-fabric-int.h
++++ b/hw/usb4/usb4-fabric-int.h
+@@ -279,6 +279,9 @@ struct USB4Port {
+     uint8_t peer_route;
+     bool dpr;                /* Downstream Port Reset asserted */
+     bool link_cached;        /* DFP: link state last acted upon */
++    bool gen2_only;
++    bool single_lane;
++    bool link_fault;
+     bool bonded;
+     bool bond_reported;      /* lane 1 hot unplug sent after bonding */
+     /*
+@@ -427,6 +430,12 @@ struct USB4Router {
+ #define USB4_MAX_ROUTERS 16
+ 
+ struct USB4Fabric {
++    uint64_t event_seq;
++    struct {
++        int64_t ms;
++        unsigned port;
++        bool up;
++    } link_events[64];
+     USB4Host *host;
+     USB4FabricConfig cfg;
+     USB4Router *hr;                          /* host router */
+@@ -503,6 +512,8 @@ unsigned usb4_lane_state(USB4Adapter *a);
+  */
+ void usb4_router_lane_bond(USB4Router *r, USB4Adapter *a);
+ bool usb4_port_link_up(USB4Port *p);
++bool usb4_link_gen2(USB4Port *p);
++bool usb4_link_single(USB4Port *p);
+ bool usb4_lane_up(USB4Adapter *a);
+ 
+ /*
+diff --git a/hw/usb4/usb4-fabric.c b/hw/usb4/usb4-fabric.c
+index 4cea04d348..799caa6dcf 100644
+--- a/hw/usb4/usb4-fabric.c
++++ b/hw/usb4/usb4-fabric.c
+@@ -272,6 +272,14 @@ static void sync_dfp(USB4Port *dfp)
+ 
+     dfp->link_cached = up;
+     if (was_up != up) {
++        if (dfp->router->is_host) {
++            USB4Fabric *f = dfp->router->fabric;
++            unsigned i = f->event_seq++ % ARRAY_SIZE(f->link_events);
++
++            f->link_events[i].ms = usb4_clock_ns() / 1000000;
++            f->link_events[i].port = dfp->index;
++            f->link_events[i].up = up;
++        }
+         port_link_changed(dfp, was_up, up);
+     }
+     hp_reconcile(dfp);
+diff --git a/hw/usb4/usb4-host.c b/hw/usb4/usb4-host.c
+index d5f6dfb91f..b9e36c2a6b 100644
+--- a/hw/usb4/usb4-host.c
++++ b/hw/usb4/usb4-host.c
+@@ -53,7 +53,7 @@
+ #include "system/block-backend.h"
+ #include "block/block-io.h"
+ #include "qom/object.h"
+-#include "usb4-internal.h"
++#include "usb4-fabric-int.h"
+ #include "trace.h"
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(USB4Host, USB4_HOST)
+@@ -340,6 +340,7 @@ struct USB4Host {
+     bool preos_cm;              /* firmware CM before the OS (usb4-preos.c) */
+     bool preos_usb3;            /* ... which also builds USB3 tunnels */
+     uint32_t num_ports;
++    uint32_t preset[2];
+     char *tunnel_port_id;       /* tunnel target for USB4 port 1 */
+     char *tunnel_port2_id;      /* tunnel target for USB4 port 2 */
+     /* USB3 Down adapter <-> xHCI mapping, ACPI only (usb4-usb3.c) */
+@@ -2915,7 +2916,20 @@ static void usb4_host_realize(PCIDevice *pd, Error **errp)
+     cfg.asm4242 = s->asm_cfg;
+     cfg.preos_cm = s->preos_cm && s->profile == USB4_PROFILE_USB4_GENERIC;
+     cfg.preos_usb3 = cfg.preos_cm && s->preos_usb3;
++    if (s->preset[0] > 3 || s->preset[1] > 3 ||
++        (s->preset[1] && s->num_ports < 2)) {
++        error_setg(errp, "Invalid USB4 port mode or port number");
++        return;
++    }
+     s->fabric = usb4_fabric_new(s, &cfg);
++    if (s->fabric) {
++        for (unsigned i = 0; i < MIN(s->fabric->hr->nports, 2); i++) {
++            USB4Port *p = &s->fabric->hr->ports[i];
++
++            p->gen2_only = s->preset[i] & 1;
++            p->single_lane = s->preset[i] & 2;
++        }
++    }
+     if (!s->fabric) {
+         warn_report_once("usb4-host: no fabric available (stub build); "
+                          "ring 0 frames will be dropped");
+@@ -3181,6 +3195,8 @@ static const Property usb4_host_properties[] = {
+     DEFINE_PROP_UINT32("asm-nvm-date", USB4Host, asm_cfg.nvm_date, 0x250708),
+     DEFINE_PROP_BOOL("intx", USB4Host, intx_on, true),
+     DEFINE_PROP_UINT32("ports", USB4Host, num_ports, 2),
++    DEFINE_PROP_UINT32("port1-mode", USB4Host, preset[0], 0),
++    DEFINE_PROP_UINT32("port2-mode", USB4Host, preset[1], 0),
+     DEFINE_PROP_STRING("tunnel-port", USB4Host, tunnel_port_id),
+     DEFINE_PROP_STRING("tunnel-port2", USB4Host, tunnel_port2_id),
+     DEFINE_PROP_STRING("usb3-xhci", USB4Host, usb3_xhci_id),
+@@ -3276,10 +3292,94 @@ static void usb4_host_class_init(ObjectClass *klass, const void *data)
+     set_bit(DEVICE_CATEGORY_USB, dc->categories);
+ }
+ 
++static char *usb4_get_links(Object *obj, Error **errp)
++{
++    USB4Host *s = USB4_HOST(obj);
++    USB4Fabric *f = s->fabric;
++    GString *out;
++    uint64_t count;
++
++    if (!f) {
++        return g_strdup("{}");
++    }
++    out = g_string_new("{\"ports\":[");
++    for (unsigned i = 0; i < f->hr->nports; i++) {
++        USB4Port *p = &f->hr->ports[i];
++        bool up = usb4_port_link_up(p);
++        bool dual = !usb4_link_single(p) && (p->bonded || s->icm);
++
++        g_string_append_printf(out,
++            "%s{\"port\":%u,\"speed\":%u,\"lanes\":%u,"
++            "\"fault\":%s,\"pcie\":%s,\"retimer\":%s}",
++            i ? "," : "", i + 1, up ? (p->gen2_only ? 10 : 20) : 0,
++            up ? (dual ? 2 : 1) : 0, p->link_fault ? "true" : "false",
++            usb4_fabric_tunnel_state(f, i + 1) == USB4_TUNNEL_UP ?
++            "true" : "false", p->has_retimer ? "true" : "false");
++    }
++    g_string_append(out, "],\"events\":[");
++    count = MIN(f->event_seq, ARRAY_SIZE(f->link_events));
++    for (uint64_t i = 0; i < count; i++) {
++        uint64_t seq = f->event_seq - count + i;
++        unsigned idx = seq % ARRAY_SIZE(f->link_events);
++
++        g_string_append_printf(out,
++            "%s{\"seq\":%" PRIu64 ",\"ms\":%" PRId64 ",\"port\":%u,"
++            "\"up\":%s}", i ? "," : "", seq + 1, f->link_events[idx].ms,
++            f->link_events[idx].port, f->link_events[idx].up ?
++            "true" : "false");
++    }
++    g_string_append(out, "]}");
++    return g_string_free(out, false);
++}
++
++static void usb4_set_link(Object *obj, const char *value, Error **errp)
++{
++    USB4Host *s = USB4_HOST(obj);
++    USB4Port *p;
++    unsigned port;
++    const char *mode;
++
++    if (!s->fabric || !value || value[0] < '1' || value[0] > '2' ||
++        value[1] != ':' || value[0] - '0' > s->fabric->hr->nports) {
++        error_setg(errp, "Expected a valid port:mode");
++        return;
++    }
++    port = value[0] - '1';
++    p = &s->fabric->hr->ports[port];
++    mode = value + 2;
++    if (!strcmp(mode, "down")) {
++        p->link_fault = true;
++    } else if (!strcmp(mode, "up")) {
++        p->link_fault = false;
++    } else {
++        unsigned preset = s->preset[port];
++
++        if (strcmp(mode, "restore") &&
++            (qemu_strtoui(mode, NULL, 10, &preset) || preset > 3)) {
++            error_setg(errp, "Expected down, up, restore or 0..3");
++            return;
++        }
++        if (usb4_port_link_up(p) &&
++            (p->gen2_only != !!(preset & 1) ||
++             p->single_lane != !!(preset & 2))) {
++            error_setg(errp, "Disconnect the link before changing its mode");
++            return;
++        }
++        p->gen2_only = preset & 1;
++        p->single_lane = preset & 2;
++        if (!strcmp(mode, "restore")) {
++            p->link_fault = false;
++        }
++    }
++    usb4_fabric_port_changed(p);
++}
++
+ static void usb4_host_instance_init(Object *obj)
+ {
+     /* Hybrid device: express on a PCIe bus, conventional elsewhere. */
+     PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
++    object_property_add_str(obj, "link-state", usb4_get_links, NULL);
++    object_property_add_str(obj, "link-control", NULL, usb4_set_link);
+     /* R28: platform force power, settable at run time with qom-set */
+     object_property_add_bool(obj, "force-power", usb4_host_get_force_power,
+                              usb4_host_set_force_power);
+diff --git a/hw/usb4/usb4-icm.c b/hw/usb4/usb4-icm.c
+index d30c949920..a934507d75 100644
+--- a/hw/usb4/usb4-icm.c
++++ b/hw/usb4/usb4-icm.c
+@@ -453,6 +453,13 @@ static void icm_announce(USB4ICM *icm, unsigned p)
+     /* R11 for a TB3 router; 13.3 for a USB4 router */
+     flags = !ip->usb4 ? ICM_DC_FLAGS :
+             ip->single_lane ? ICM_DC_FLAGS_USB4_X1 : ICM_DC_FLAGS_USB4;
++    /* Linux icm.c takes link speed and width from the event flags. */
++    if (usb4_link_gen2(dr->up_port)) {
++        flags &= ~(1u << 7);
++    }
++    if (usb4_link_single(dr->up_port)) {
++        flags &= ~(1u << 5);
++    }
+     dw[0] = icm_header(ICM_EV_DEVICE_CONNECTED, flags);
+     for (unsigned i = 0; i < 4; i++) {
+         dw[1 + i] = ldl_le_p(ip->uuid + 4 * i);
+diff --git a/hw/usb4/usb4-router-tb3.c b/hw/usb4/usb4-router-tb3.c
+index cdd7452753..4f4d04a6e4 100644
+--- a/hw/usb4/usb4-router-tb3.c
++++ b/hw/usb4/usb4-router-tb3.c
+@@ -760,6 +760,14 @@ uint32_t usb4_router_tb3_read_dw(USB4Router *r, USB4Adapter *a, unsigned cs,
+     v = a->cs[off];
+     if (a->kind == USB4_ADP_LANE) {
+         v = lane_read(a, off, v);
++        if (off == TB3_ADP_LANE_CS1 && usb4_lane_up(a)) {
++            if (usb4_link_gen2(a->port)) {
++                v = (v & ~(15u << 16)) | (8u << 16);
++            }
++            if (usb4_link_single(a->port)) {
++                v = (v & ~(63u << 20)) | (1u << 20);
++            }
++        }
+     } else if ((a->kind == USB4_ADP_PCIE_DOWN ||
+                 a->kind == USB4_ADP_PCIE_UP) && off == TB3_ADP_PCIE_CAP) {
+         /*
+diff --git a/hw/usb4/usb4-router.c b/hw/usb4/usb4-router.c
+index accc21a7b0..eefaac9492 100644
+--- a/hw/usb4/usb4-router.c
++++ b/hw/usb4/usb4-router.c
+@@ -527,6 +527,16 @@ static bool lane_disabled(USB4Adapter *a)
+     return a && (a->cs[USB4_ADP_CAP_LANE + 1] & (1u << 14));
+ }
+ 
++bool usb4_link_gen2(USB4Port *p)
++{
++    return p->gen2_only || (p->partner && p->partner->gen2_only);
++}
++
++bool usb4_link_single(USB4Port *p)
++{
++    return p->single_lane || (p->partner && p->partner->single_lane);
++}
++
+ /*
+  * Physical link of a USB4 port: cable present, no Downstream Port Reset
+  * and lane 0 enabled on both sides (Spec 4.4.5, 4.4.6, 6.9). A device
+@@ -539,6 +549,10 @@ bool usb4_port_link_up(USB4Port *p)
+     USB4Port *q = p->partner;
+     USB4Port *dfp;
+ 
++    if (p->link_fault || (q && q->link_fault)) {
++        return false;
++    }
++
+     if (p->peer) {
+         return p->peer_connected && !p->dpr && !p->link_hold &&
+                !p->usb_mode && !lane_disabled(p->lane[0]);
+@@ -564,6 +578,9 @@ bool usb4_lane_up(USB4Adapter *a)
+     if (a->lane == 0) {
+         return true;
+     }
++    if (usb4_link_single(p)) {
++        return false;
++    }
+     return !lane_disabled(a) &&
+            (p->peer || !lane_disabled(p->partner->lane[1]));
+ }
+@@ -887,7 +904,8 @@ static uint32_t lane_cs1(USB4Adapter *a, uint32_t v)
+     }
+     v |= (uint32_t)st << 26;
+     if (st == USB4_LANE_CL0) {
+-        v |= 0x4u << 16;                       /* Current: Gen 3 */
++        /* Linux tb_port_get_link_speed() reads the per-lane speed. */
++        v |= (usb4_link_gen2(a->port) ? 8u : 4u) << 16;
+         v |= (a->port->bonded ? 2u : 1u) << 20; /* Negotiated width */
+     }
+     return v;
+diff --git a/tests/qtest/usb4-host-test.c b/tests/qtest/usb4-host-test.c
+index 391ca65211..d83815b0aa 100644
+--- a/tests/qtest/usb4-host-test.c
++++ b/tests/qtest/usb4-host-test.c
+@@ -1445,10 +1445,30 @@ static void test_device_help(void)
+     g_assert_nonnull(strstr(out, "x-reply-faults=<str>"));
+ }
+ 
++static void test_link_control(void)
++{
++    QTestState *qts = qtest_init("-nodefaults -machine pc "
++                                 "-device usb4-host,id=u4,ports=1");
++    const char *bad[] = { "0:up", "2:up", "1:4", "1:1x", "", "1:" };
++    const char *good[] = { "1:down", "1:3", "1:restore", "1:up" };
++    const char *fmt = "{'execute':'qom-set','arguments':{"
++                      "'path':'/machine/peripheral/u4',"
++                      "'property':'link-control','value':%s}}";
++
++    for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
++        qobject_unref(qtest_qmp_assert_failure_ref(qts, fmt, bad[i]));
++    }
++    for (size_t i = 0; i < ARRAY_SIZE(good); i++) {
++        qtest_qmp_assert_success(qts, fmt, good[i]);
++    }
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+ 
++    qtest_add_func("/usb4-host/link-control", test_link_control);
+     qtest_add_func("/usb4-host/device-help", test_device_help);
+ #ifndef _WIN32
+     qtest_add_func("/usb4-host/peer-hotplug", test_peer_hotplug);

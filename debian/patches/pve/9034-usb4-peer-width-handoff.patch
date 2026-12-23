@@ -1,0 +1,50 @@
+Description: Respect single-lane peer settings and disconnect during firmware handoff
+Origin: vendor, QEMU v11.0.3_hw/usb4
+X-QEMU-Base-Commit: bcab6ca8fecc12d7e7b530ef231390e7ce83198f
+X-QEMU-Commit: 597635ab91b182d8309485b0e4f48f8782242b82
+Forwarded: not-needed
+
+diff --git a/hw/usb4/usb4-fabric.c b/hw/usb4/usb4-fabric.c
+index 392f438fa7..d659fbd91d 100644
+--- a/hw/usb4/usb4-fabric.c
++++ b/hw/usb4/usb4-fabric.c
+@@ -669,7 +669,21 @@ static void reevaluate_kind(USB4Fabric *f, bool usb3, USB4TunnelReason why)
+             t->boot_path = false;
+         }
+         if (t->handing_over) {
+-            if (st == USB4_TUNNEL_DOWN && in.device_attached &&
++            USB4Router *parent = r;
++            bool fault = false;
++
++            /* A simulated cable fault leaves the router object attached.
++             * It must still end firmware handoff for the whole subtree. */
++            while (parent->up_port && parent->up_port->partner) {
++                USB4Port *p = parent->up_port->partner;
++
++                if (p->link_fault) {
++                    fault = true;
++                    break;
++                }
++                parent = p->router;
++            }
++            if (!fault && st == USB4_TUNNEL_DOWN && in.device_attached &&
+                 t->dev == r->dev) {
+                 continue;
+             }
+diff --git a/hw/usb4/usb4-router.c b/hw/usb4/usb4-router.c
+index de9dcad0d6..d651a800a7 100644
+--- a/hw/usb4/usb4-router.c
++++ b/hw/usb4/usb4-router.c
+@@ -970,6 +970,12 @@ static uint32_t adp_read_dw(USB4Router *r, USB4Adapter *a, unsigned off)
+             v |= (a->lane && a->port->bonded ? 0u :
+                   tbt && !a->port->bonded ? 60u : 120u) << 20;
+         }
++    } else if (a->kind == USB4_ADP_LANE && off == USB4_ADP_CAP_LANE &&
++               a->port->peer && usb4_link_single(a->port)) {
++        /* Linux xdomain.c uses the remote adapter's supported widths
++         * to decide whether to initiate bonding. The second lane is
++         * unavailable while this virtual cable is limited to x1. */
++        v = (v & ~(0x3fu << 20)) | (1u << 20);
+     } else if (a->kind == USB4_ADP_LANE &&
+                off == USB4_ADP_CAP_LANE + 1) {
+         v = lane_cs1(a, v);
