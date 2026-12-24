@@ -1,0 +1,4486 @@
+Description: Simulate RTW88 wireless adapters and Bluetooth companions
+Origin: vendor, QEMU v11.0.3_hw/rtw88
+X-QEMU-Base-Commit: 8d791ea6f402c133008f4c0190aba529afc8cf95
+X-QEMU-Commit: 984a93f03991a5d5cdc86aa4391268964b8d2162
+Forwarded: not-needed
+
+diff --git a/contrib/rtw88/Makefile b/contrib/rtw88/Makefile
+new file mode 100644
+index 0000000000..db7b1a99d4
+--- /dev/null
++++ b/contrib/rtw88/Makefile
+@@ -0,0 +1,16 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Build a private hostapd with only the virtual RTW88 transport.
++WPA_SOURCE ?= wpa_2.10.orig.tar.xz
++WPA_SHA256 := b39f85be9d8fd58adee1acae3735ec0a1f7bdc460fe3f6fd76a1d57e9ac910c6
++OUT ?= build
++
++.PHONY: all
++all: $(OUT)/hostapd/hostapd
++
++$(OUT)/hostapd/hostapd: driver.c hostapd.config $(WPA_SOURCE)
++	echo '$(WPA_SHA256)  $(WPA_SOURCE)' | sha256sum -c -
++	mkdir -p $(OUT)
++	tar -xf $(WPA_SOURCE) -C $(OUT) --strip-components=1
++	cp driver.c $(OUT)/src/drivers/driver_none.c
++	cp hostapd.config $(OUT)/hostapd/.config
++	$(MAKE) -C $(OUT)/hostapd hostapd
+diff --git a/contrib/rtw88/driver.c b/contrib/rtw88/driver.c
+new file mode 100644
+index 0000000000..aaa8d85e78
+--- /dev/null
++++ b/contrib/rtw88/driver.c
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: BSD-3-Clause */
++#include "includes.h"
++#include "common.h"
++#include "driver.h"
++#include "eloop.h"
++#include "ap/hostapd.h"
++#include "ap/ieee802_11.h"
++#include "ap/ieee802_1x.h"
++#include "common/ieee802_11_defs.h"
++
++struct radio {
++    struct hostapd_data *ap;
++    int fd;
++};
++
++static int radio_send(struct radio *d, u8 kind, const u8 *data, size_t len)
++{
++    u8 packet[4097];
++    if (len > sizeof(packet) - 1) {
++        return -1;
++    }
++    packet[0] = kind;
++    memcpy(packet + 1, data, len);
++    return send(d->fd, packet, len + 1, MSG_NOSIGNAL) ==
++           (ssize_t)len + 1 ? 0 : -1;
++}
++
++static void radio_rx(int fd, void *ctx, void *arg)
++{
++    struct radio *d = ctx;
++    u8 data[4097];
++    ssize_t n = recv(fd, data, sizeof(data), 0);
++    struct hostapd_frame_info fi = {
++        .freq = d->ap->iface->freq, .ssi_signal = -35,
++    };
++    if (n <= 0) {
++        eloop_terminate();
++        return;
++    }
++    if (data[0] == 1 && n >= 25) {
++        ieee802_11_mgmt(d->ap, data + 1, n - 1, &fi);
++    }
++    if (data[0] == 2 && n >= 11) {
++        ieee802_1x_receive(d->ap, data + 1, data + 7, n - 7);
++    }
++    if (data[0] == 3 && n >= 25) {
++        ieee802_11_mgmt_cb(d->ap, data + 1, n - 1, (data[1] >> 4) & 15, 1);
++    }
++}
++
++static void authorized(void *ctx, const u8 *addr, int on, const u8 *p2p)
++{
++    radio_send(ctx, on ? 4 : 5, addr, ETH_ALEN);
++}
++
++static void *radio_init(struct hostapd_data *hapd,
++                        struct wpa_init_params *params)
++{
++    struct radio *d = os_zalloc(sizeof(*d));
++    if (!d || !params->bssid) {
++        os_free(d);
++        return NULL;
++    }
++    d->ap = hapd;
++    d->fd = 3;
++    memcpy(params->own_addr, params->bssid, ETH_ALEN);
++    hapd->sta_authorized_cb = authorized;
++    hapd->sta_authorized_cb_ctx = d;
++    if (eloop_register_read_sock(d->fd, radio_rx, d, NULL)) {
++        os_free(d);
++        return NULL;
++    }
++    return d;
++}
++
++static void radio_exit(void *priv)
++{
++    struct radio *d = priv;
++    eloop_unregister_read_sock(d->fd);
++    os_free(d);
++}
++
++static int radio_mgmt(void *priv, const u8 *data, size_t len,
++    int noack, unsigned int freq, const u16 *csa, size_t n, int no_encrypt,
++    unsigned int wait)
++{
++    return radio_send(priv, 1, data, len);
++}
++
++static int radio_eapol(void *priv, const u8 *addr, const u8 *data,
++                       size_t len, int encrypt, const u8 *own, u32 flags)
++{
++    return radio_send(priv, 2, data, len);
++}
++
++const struct wpa_driver_ops wpa_driver_none_ops = {
++    .name = "rtw88",
++    .desc = "RTW88 simulated access point",
++    .hapd_init = radio_init,
++    .hapd_deinit = radio_exit,
++    .send_mlme = radio_mgmt,
++    .hapd_send_eapol = radio_eapol,
++};
+diff --git a/contrib/rtw88/hostapd.config b/contrib/rtw88/hostapd.config
+new file mode 100644
+index 0000000000..2101ed5aef
+--- /dev/null
++++ b/contrib/rtw88/hostapd.config
+@@ -0,0 +1,11 @@
++CONFIG_DRIVER_NONE=y
++CONFIG_SAE=y
++CONFIG_IEEE80211W=y
++CONFIG_WEP=y
++CONFIG_TLS=openssl
++CONFIG_NO_RADIUS=y
++CONFIG_NO_ACCOUNTING=y
++CONFIG_NO_VLAN=y
++CONFIG_NO_DUMP_STATE=y
++CONFIG_L2_PACKET=none
++NEED_AP_MLME=y
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 3102587469..789b898c80 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -3,6 +3,10 @@ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_nic.c'))
+ system_ss.add(when: 'CONFIG_NE2000_COMMON', if_true: files('ne2000.c'))
+ 
+ # PCI network cards
++if host_os == 'linux'
++  system_ss.add(when: ['CONFIG_PCI_EXPRESS', 'CONFIG_USB', 'CONFIG_SD'],
++                if_true: files('rtw88.c'))
++endif
+ system_ss.add(when: 'CONFIG_NE2000_PCI', if_true: files('ne2000-pci.c'))
+ system_ss.add(when: 'CONFIG_EEPRO100_PCI', if_true: files('eepro100.c'))
+ system_ss.add(when: 'CONFIG_PCNET_PCI', if_true: files('pcnet-pci.c'))
+diff --git a/hw/net/rtw88.c b/hw/net/rtw88.c
+new file mode 100644
+index 0000000000..c333e9a885
+--- /dev/null
++++ b/hw/net/rtw88.c
+@@ -0,0 +1,2040 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Realtek RTW88 simulated radios. Register and transport behavior follows
++ * lwfinger/rtw88 (mac.c, efuse.c, pci.c, usb.c, sdio.c, rtw8723x.h).
++ */
++#include "qemu/osdep.h"
++#include "hw/net/rtw88-group.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pcie.h"
++#include "hw/pci/msi.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/core/resettable.h"
++#include "net/net.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "qemu/bswap.h"
++#include "qapi/error.h"
++
++#include "hw/sd/sd.h"
++#include "hw/usb/usb.h"
++#include "../usb/desc.h"
++#include "qemu/main-loop.h"
++#include "qemu/sockets.h"
++#include "net/eth.h"
++#include "qemu/cutils.h"
++#include "qemu/timer.h"
++#include "qobject/qjson.h"
++#include "qobject/qlist.h"
++#include "qobject/qdict.h"
++#include "qobject/qstring.h"
++
++#define RTW_MAX_AP 32
++#define RTW_DEFAULT_PASSWORD "password12345"
++typedef enum Security {
++    OPEN_AP, WEP_AP, WPA_AP, WPA2_AP, WPA3_AP, MIXED_AP, SECURITY_COUNT
++} Security;
++
++typedef struct AccessPoint {
++    char ssid[33];
++    char password[64];
++    uint8_t mac[6];
++    int channel;
++    int signal;
++    Security security;
++    bool hidden;
++} AccessPoint;
++
++typedef struct Environment {
++    unsigned count;
++    AccessPoint ap[RTW_MAX_AP];
++} Environment;
++
++static const char *const security_names[] = {
++    "open", "wep", "wpa", "wpa2", "wpa3", "mixed",
++};
++
++#define TYPE_RTW_PCI "rtw88-pcie"
++#define TYPE_RTW_USB "rtw88-usb"
++OBJECT_DECLARE_SIMPLE_TYPE(RtwPCI, RTW_PCI)
++OBJECT_DECLARE_SIMPLE_TYPE(RtwUSB, RTW_USB)
++
++#define TYPE_RTW_SD "rtw88-sdio"
++OBJECT_DECLARE_SIMPLE_TYPE(RtwSD, RTW_SD)
++static void sd_irq(RtwSD *sd);
++
++typedef struct Rtw88 {
++    PCIDevice *pci;
++    USBDevice *usb;
++    RtwSD *sd;
++    GQueue incoming;
++    MemoryRegion mmio;
++    char *chip;
++    RtwGroup peers;
++    unsigned ad_len;
++    uint8_t ad[1024];
++    QEMUTimer *announce;
++    uint16_t id;
++    bool legacy;
++    uint32_t txptr[5], rx_index;
++    NICConf conf;
++    NICState *nic;
++    QEMUTimer *beacon, *tune;
++    QEMUTimer *tx_report;
++    uint64_t pending_reports;
++    uint64_t pci_reports[5];
++    uint8_t channel;
++    uint8_t bssid[6], station[6];
++    uint16_t tag, seq;
++    Environment air;
++    bool irq, authorized;
++    uint64_t rxpn;
++    uint8_t cam[4][32];
++    uint8_t rx_cipher;
++    int auth_fd;
++    int64_t next_start;
++    uint8_t regs[0x10000];
++    uint8_t dbi[4096];
++    uint8_t efuse[64];
++} Rtw88;
++
++struct RtwPCI {
++    PCIDevice parent_obj;
++    Rtw88 radio;
++};
++
++struct RtwUSB {
++    USBDevice parent_obj;
++    Rtw88 radio;
++    USBDesc desc;
++};
++
++struct RtwSD {
++    DeviceState parent_obj;
++    Rtw88 radio;
++    uint8_t cccr[0x400], local[0x100], buf[0x10000];
++    unsigned len, pos, addr, fn;
++    bool incr, wr;
++};
++
++static Rtw88 *radio(Object *obj)
++{
++    if (object_dynamic_cast(obj, TYPE_RTW_SD)) {
++        return &RTW_SD(obj)->radio;
++    }
++    if (object_dynamic_cast(obj, TYPE_RTW_USB)) {
++        return &RTW_USB(obj)->radio;
++    }
++    return &RTW_PCI(obj)->radio;
++}
++
++static bool single_band(const Rtw88 *s)
++{
++    return s->id == 0xd723 || s->id == 0xb703 || s->id == 0xb723;
++}
++
++static void rtw_auth_close(Rtw88 *s);
++
++static void rtw_reset(DeviceState *dev)
++{
++    Rtw88 *s = radio(OBJECT(dev));
++    rtw_auth_close(s);
++    g_queue_clear_full(&s->incoming, (GDestroyNotify)g_byte_array_unref);
++    timer_del(s->beacon);
++    timer_del(s->tune);
++    timer_del(s->tx_report);
++    s->pending_reports = 0;
++    memset(s->pci_reports, 0, sizeof(s->pci_reports));
++    timer_del(s->announce);
++    s->ad_len = 0;
++    s->channel = 0;
++    s->rx_index = 0;
++    memset(s->txptr, 0, sizeof(s->txptr));
++    s->tag = 0;
++    s->irq = false;
++    memset(s->bssid, 0, 6);
++    memset(s->cam, 0, sizeof(s->cam));
++    memset(s->dbi, 0, sizeof(s->dbi));
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[6] = 2;
++    s->regs[0x100] = 0xea;
++    if (s->id == 0x8812 || s->id == 0x8821) {
++        /* rtw88xxa checks TXPKT_EMPTY before switching to 5 GHz. */
++        s->regs[0x41a] = 0x30;
++    }
++    stl_le_p(s->regs + 0xf0, (s->id == 0xc821 || single_band(s) ||
++                            s->id == 0x8821) ? 0x3000 : 0x08003000);
++    /* Unity digital gain (Q10) and completed calibration. */
++    stl_le_p(s->regs + 0x1bfc, 0x84000000);
++}
++
++static uint64_t rtw_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Rtw88 *s = opaque;
++    return ldn_le_p(s->regs + addr, size);
++}
++
++static void rtw_irq(Rtw88 *s)
++{
++    PCIDevice *pci = s->pci;
++    uint8_t *r = s->regs;
++    bool pending = (ldl_le_p(r + 0xb0) & ldl_le_p(r + 0xb4)) ||
++                   (ldl_le_p(r + 0x10b8) & ldl_le_p(r + 0x10bc));
++
++    if (!pci) {
++        return;
++    }
++    if (msi_enabled(pci)) {
++        if (pending && !s->irq) {
++            msi_notify(pci, 0);
++        }
++    } else {
++        pci_set_irq(pci, pending);
++    }
++    s->irq = pending;
++}
++
++/* PCI descriptors hold unsigned addresses. ldl_le_p returns signed int. */
++static dma_addr_t rtw_dma32(const void *ptr)
++{
++    return (uint32_t)ldl_le_p(ptr);
++}
++
++static void rtw_rx(Rtw88 *s, const uint8_t *pkt, size_t len, int channel,
++                   int signal)
++{
++    PCIDevice *pci = s->pci;
++    uint8_t *r = s->regs;
++    unsigned count = lduw_le_p(r + 0x382) & 0xfff;
++    unsigned pos = lduw_le_p(r + 0x3b6);
++    dma_addr_t base = rtw_dma32(r + 0x338);
++    uint8_t bd[8], hdr[56] = { 0 };
++    unsigned offset = channel ? sizeof(hdr) : 24;
++    dma_addr_t dst;
++
++    if (channel) {
++        stl_le_p(hdr, len | (4 << 16) | (1 << 26) | (1 << 27));
++        if (len > 2 && (pkt[1] & 0x40)) {
++            hdr[2] |= s->rx_cipher << 4;
++            hdr[3] &= ~8;
++        }
++        hdr[12] = 4;
++        hdr[24] = 1;
++        hdr[25] = hdr[26] = 110 + signal;
++        hdr[30] = channel;
++        if (s->id == 0xb723 || s->id == 0xb703) {
++            /* phy_status_8723x has separate AGC and OFDM PWDB scales. */
++            hdr[24] = (110 + signal) / 2;
++            hdr[28] = (110 + signal) * 2;
++        }
++        if (s->id == 0x8812 || s->id == 0x8821 || s->id == 0x8813) {
++            hdr[24] = hdr[25] = hdr[47] = hdr[48] = 110 + signal;
++        }
++    } else {
++        stl_le_p(hdr, len);
++        stl_le_p(hdr + 8, 1 << 28);
++    }
++    if (s->usb || s->sd) {
++        GByteArray *msg;
++
++        if (s->incoming.length >= 128) {
++            return;
++        }
++        msg = g_byte_array_sized_new(offset + len);
++        g_byte_array_append(msg, hdr, offset);
++        g_byte_array_append(msg, pkt, len);
++        g_queue_push_tail(&s->incoming, msg);
++        if (s->sd) {
++            sd_irq(s->sd);
++        } else {
++            usb_wakeup(usb_ep_get(s->usb, USB_TOKEN_IN, 1), 0);
++        }
++        return;
++    }
++    if (s->legacy) {
++        uint8_t desc[32];
++        base = rtw_dma32(r + 0x340);
++        dma_addr_t ptr = base + s->rx_index * sizeof(desc);
++
++        if (!base || pci_dma_read(pci, ptr, desc,
++                         sizeof(desc)) != MEMTX_OK ||
++            !(desc[3] & 0x80) ||
++            (lduw_le_p(desc) & 0x3fff) < len + offset - 24) {
++            return;
++        }
++        dst = rtw_dma32(desc + 24);
++        hdr[3] |= desc[3] & 0x40;
++        if (pci_dma_write(pci, dst, hdr + 24, offset - 24) != MEMTX_OK ||
++            pci_dma_write(pci, dst + offset - 24, pkt, len) != MEMTX_OK ||
++            pci_dma_write(pci, ptr, hdr, 24) != MEMTX_OK) {
++            return;
++        }
++        s->rx_index = (desc[3] & 0x40) ? 0 : (s->rx_index + 1) % 512;
++        r[0xb4] |= 1;
++        return;
++    }
++    if (!base || pos >= count || (pos + 1) % count == lduw_le_p(r + 0x3b4) ||
++        pci_dma_read(pci, base + pos * 8, bd, 8) != MEMTX_OK ||
++        (lduw_le_p(bd) & 0x3fff) < offset + len) {
++        return;
++    }
++    dst = rtw_dma32(bd + 4);
++    stw_le_p(bd + 2, s->tag);
++    if (pci_dma_write(pci, dst, hdr, offset) != MEMTX_OK ||
++        pci_dma_write(pci, dst + offset, pkt, len) != MEMTX_OK ||
++        pci_dma_write(pci, base + pos * 8 + 2, bd + 2, 2) != MEMTX_OK) {
++        return;
++    }
++    s->tag = (s->tag + 1) & 8191;
++    stw_le_p(r + 0x3b6, (pos + 1) % count);
++    r[0xb4] |= 1;
++}
++
++static void default_air(Environment *air)
++{
++    static const int channels[] = {
++        1, 6, 11, 1, 6, 11, 36, 40, 44, 48, 36, 40
++    };
++
++    air->count = ARRAY_SIZE(channels);
++    for (unsigned i = 0; i < air->count; i++) {
++        AccessPoint *ap = &air->ap[i];
++        g_autofree char *mode = g_ascii_strup(security_names[i % 6], -1);
++
++        ap->security = i % 6;
++        pstrcpy(ap->password, sizeof(ap->password),
++                RTW_DEFAULT_PASSWORD);
++        ap->channel = channels[i];
++        ap->signal = -30 - 5 * i;
++        ap->mac[0] = 2;
++        ap->mac[1] = 0x88;
++        ap->mac[5] = i + 1;
++        snprintf(ap->ssid, sizeof(ap->ssid), "RTW88-%s-%s",
++                 ap->channel <= 14 ? "2G4" : "5G", mode);
++    }
++}
++
++static char *get_air(Object *obj, Error **errp)
++{
++    Environment *air = &radio(obj)->air;
++    g_autoptr(QList) list = qlist_new();
++
++    for (unsigned i = 0; i < air->count; i++) {
++        AccessPoint *ap = &air->ap[i];
++        g_autofree char *addr = qemu_mac_strdup_printf(ap->mac);
++        QDict *d = qdict_new();
++
++        qdict_put_str(d, "ssid", ap->ssid);
++        qdict_put_str(d, "bssid", addr);
++        qdict_put_int(d, "channel", ap->channel);
++        qdict_put_int(d, "rssi", ap->signal);
++        qdict_put_str(d, "security", security_names[ap->security]);
++        qdict_put_bool(d, "hidden", ap->hidden);
++        qlist_append(list, d);
++    }
++    return g_string_free(qobject_to_json(QOBJECT(list)), false);
++}
++
++static bool valid_channel(int64_t ch)
++{
++    return (ch >= 1 && ch <= 14) ||
++           (ch >= 36 && ch <= 64 && !(ch % 4)) ||
++           (ch >= 100 && ch <= 144 && !(ch % 4)) ||
++           (ch >= 149 && ch <= 165 && (ch % 4) == 1);
++}
++
++static void set_air(Object *obj, const char *str, Error **errp)
++{
++    Environment air = { 0 };
++    QObject *data = qobject_from_json(str, errp);
++    g_autoptr(QList) list = qobject_to(QList, data);
++    const QListEntry *entry;
++
++    if (!data) {
++        return;
++    }
++    if (!list) {
++        qobject_unref(data);
++        error_setg(errp, "Expected hotspot array");
++        return;
++    }
++    if (qlist_size(list) > RTW_MAX_AP) {
++        error_setg(errp, "Expected an array of up to %d hotspots", RTW_MAX_AP);
++        return;
++    }
++    QLIST_FOREACH_ENTRY(list, entry) {
++        QDict *d = qobject_to(QDict, qlist_entry_obj(entry));
++        AccessPoint *ap = &air.ap[air.count];
++        const char *ssid = d ? qdict_get_try_str(d, "ssid") : NULL;
++        const char *mac = d ? qdict_get_try_str(d, "bssid") : NULL;
++        const char *sec = d ? qdict_get_try_str(d, "security") : NULL;
++        int64_t ch = d ? qdict_get_try_int(d, "channel", 0) : 0;
++        int64_t signal = d ? qdict_get_try_int(d, "rssi", -50) : 0;
++
++        if (!ssid || !*ssid || strlen(ssid) > 32 || !valid_channel(ch) ||
++            signal < -100 || signal > -1 || !mac || strlen(mac) != 17 ||
++            !sec || !g_regex_match_simple(
++                "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$", mac, 0, 0)) {
++            error_setg(errp, "Invalid hotspot at index %u", air.count);
++            return;
++        }
++        for (unsigned i = 0; i < 6; i++) {
++            ap->mac[i] = g_ascii_xdigit_value(mac[3 * i]) * 16 +
++                         g_ascii_xdigit_value(mac[3 * i + 1]);
++        }
++        if (is_multicast_ether_addr(ap->mac) ||
++            !memcmp(ap->mac, (uint8_t[6]) { 0 }, 6)) {
++            error_setg(errp, "Invalid BSSID %s", mac);
++            return;
++        }
++        for (unsigned i = 0; i < air.count; i++) {
++            if (!memcmp(ap->mac, air.ap[i].mac, 6)) {
++                error_setg(errp, "Duplicate BSSID %s", mac);
++                return;
++            }
++        }
++        for (ap->security = 0; ap->security < SECURITY_COUNT; ap->security++) {
++            if (!strcmp(sec, security_names[ap->security])) {
++                break;
++            }
++        }
++        if (ap->security == SECURITY_COUNT) {
++            error_setg(errp, "Unknown security mode %s", sec);
++            return;
++        }
++        const char *pw = qdict_get_try_str(d, "password");
++        if (ap->security != OPEN_AP) {
++            if (!pw) {
++                pw = RTW_DEFAULT_PASSWORD;
++            }
++            size_t n = strlen(pw);
++            if (strpbrk(pw, "\r\n") || n > 63 ||
++                (ap->security == WEP_AP ? (n != 5 && n != 13) : n < 8)) {
++                error_setg(errp, "Invalid hotspot password at %u", air.count);
++                return;
++            }
++            pstrcpy(ap->password, sizeof(ap->password), pw);
++        }
++        pstrcpy(ap->ssid, sizeof(ap->ssid), ssid);
++        ap->channel = ch;
++        ap->signal = signal;
++        ap->hidden = qdict_get_try_bool(d, "hidden", false);
++        air.count++;
++    }
++    Rtw88 *s = radio(obj);
++    /* Preserve association on signal-only edits. */
++    for (unsigned i = 0; i < s->air.count; i++) {
++        AccessPoint *old = &s->air.ap[i];
++        if (memcmp(old->mac, s->bssid, 6)) {
++            continue;
++        }
++        bool keep = false;
++        for (unsigned j = 0; j < air.count; j++) {
++            AccessPoint *next = &air.ap[j];
++            if (!memcmp(next->mac, old->mac, 6) &&
++                !strcmp(next->ssid, old->ssid) &&
++                next->security == old->security &&
++                !strcmp(next->password, old->password) &&
++                next->channel == old->channel) {
++                keep = true;
++                break;
++            }
++        }
++        if (!keep) {
++            uint8_t deauth[30] = { 0xc0 };
++            /*
++             * A station using protected management frames can ignore a
++             * plain deauth. Report the vanished AP through rtw88's
++             * C2H_BCN_FILTER_NOTIFY / BCN_FILTER_CONNECTION_LOSS as well.
++             */
++            const uint8_t lost[8] = { 0x36, 0, 0, 1 };
++
++            memcpy(deauth + 4, s->station, 6);
++            memcpy(deauth + 10, old->mac, 6);
++            memcpy(deauth + 16, old->mac, 6);
++            stw_le_p(deauth + 22, s->seq++ << 4);
++            deauth[24] = 3;
++            rtw_rx(s, deauth, sizeof(deauth), old->channel, old->signal);
++            rtw_rx(s, lost, sizeof(lost), 0, 0);
++            rtw_irq(s);
++            rtw_auth_close(s);
++            timer_del(s->beacon);
++            memset(s->bssid, 0, 6);
++        }
++        break;
++    }
++    s->air = air;
++}
++
++static void set_air_file(Object *obj, const char *file, Error **errp)
++{
++    g_autofree char *text = NULL;
++    g_autoptr(GError) error = NULL;
++    gsize len;
++
++    if (!g_file_get_contents(file, &text, &len, &error)) {
++        error_setg(errp, "Cannot read wireless configuration: %s",
++                   error->message);
++        return;
++    }
++    if (len > 65536) {
++        error_setg(errp, "Wireless configuration exceeds 64 KiB");
++        return;
++    }
++    set_air(obj, text, errp);
++}
++
++static size_t beacon_ies(uint8_t *p, const AccessPoint *ap, bool probe)
++{
++    static const uint8_t rates[] = { 0x82, 0x84, 0x8b, 0x96, 12, 24, 48, 108 };
++    static const uint8_t rates5[] = { 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108 };
++    static const uint8_t wpa[] = {
++        221, 22, 0, 80, 242, 1, 1, 0, 0, 80, 242, 4,
++        1, 0, 0, 80, 242, 4, 1, 0, 0, 80, 242, 2
++    };
++    static const uint8_t rsn[] = {
++        48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0,
++        0, 15, 172, 2, 0, 0
++    };
++    static const uint8_t mixed[] = {
++        48, 24, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 2, 0,
++        0, 15, 172, 2, 0, 15, 172, 8, 0x80, 0
++    };
++    uint8_t *start = p;
++    size_t n = ap->hidden && !probe ? 0 : strlen(ap->ssid);
++
++    *p++ = 0;
++    *p++ = n;
++    memcpy(p, ap->ssid, n);
++    p += n;
++    *p++ = 1;
++    *p++ = 8;
++    memcpy(p, ap->channel <= 14 ? rates : rates5, 8);
++    p += 8;
++    *p++ = 3;
++    *p++ = 1;
++    *p++ = ap->channel;
++    if (!probe) {
++        memcpy(p, (uint8_t[]){ 5, 4, 0, 1, 0, 0 }, 6);
++        p += 6;
++    }
++    switch (ap->security) {
++    case WPA_AP:
++        memcpy(p, wpa, sizeof(wpa));
++        p += sizeof(wpa);
++        break;
++    case WPA2_AP:
++    case WPA3_AP:
++        memcpy(p, rsn, sizeof(rsn));
++        if (ap->security == WPA3_AP) {
++            p[19] = 8; /* SAE */
++            p[20] = 0xc0; /* Management frame protection required */
++        }
++        p += sizeof(rsn);
++        break;
++    case MIXED_AP:
++        memcpy(p, mixed, sizeof(mixed));
++        p += sizeof(mixed);
++        break;
++    default:
++        break;
++    }
++    return p - start;
++}
++
++static void rtw_beacon(Rtw88 *s, const AccessPoint *ap)
++{
++    uint8_t pkt[160] = { 0x80 };
++
++    memset(pkt + 4, 0xff, 6);
++    memcpy(pkt + 10, ap->mac, 6);
++    memcpy(pkt + 16, ap->mac, 6);
++    stw_le_p(pkt + 22, s->seq++ << 4);
++    stq_le_p(pkt + 24, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++    stw_le_p(pkt + 32, 100);
++    stw_le_p(pkt + 34, 0x401 | (ap->security != OPEN_AP ? 0x10 : 0));
++    size_t n = beacon_ies(pkt + 36, ap, false);
++    rtw_rx(s, pkt, 36 + n + 4, ap->channel, ap->signal);
++}
++
++/* One private Linux abstract socket per member, no shared host interfaces. */
++static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
++{
++    uint8_t pkt[2401];
++    if (s->peers.peer_fd < 0 || length < 24 || length > sizeof(pkt) - 1 ||
++        !s->channel) {
++        return;
++    }
++    pkt[0] = s->channel;
++    memcpy(pkt + 1, frame, length);
++    group_send(&s->peers, pkt, length + 1);
++}
++
++static void peer_read(void *opaque)
++{
++    Rtw88 *s = opaque;
++    uint8_t pkt[2405] = { 0 };
++    ssize_t len = group_read(&s->peers, pkt, sizeof(pkt) - 4);
++    if (len < 25 || !valid_channel(pkt[0]) ||
++        (single_band(s) && pkt[0] > 14) || s->regs[0x100] == 0xea) {
++        return;
++    }
++    /* An incoming beacon must not tune an uninitialized receiver. */
++    if (!s->channel || !(s->regs[0x100] & BIT(7))) {
++        return;
++    }
++    if (pkt[1] != 0x80 && s->channel != pkt[0]) {
++        return;
++    }
++    rtw_rx(s, pkt + 1, len + 3, pkt[0], -40);
++    rtw_irq(s);
++}
++
++static void peer_beacon(void *opaque)
++{
++    Rtw88 *s = opaque;
++    if (s->ad_len) {
++        stw_le_p(s->ad + 22, s->seq++ << 4);
++        stq_le_p(s->ad + 24, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++        peer_send(s, s->ad, s->ad_len);
++        timer_mod(s->announce, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
++    }
++}
++
++static void peer_reserved(Rtw88 *s, const uint8_t *buf, size_t len)
++{
++    if (s->peers.peer_fd < 0 || len < 38 || buf[0] != 0x80 || buf[36] != 0) {
++        return;
++    }
++    unsigned n = 36;
++    len = MIN(len, sizeof(s->ad));
++    while (n + 2 <= len && n + 2 + buf[n + 1] <= len) {
++        if (n > 36 && buf[n] == 0) {
++            break;
++        }
++        if ((buf[n] == 3 || buf[n] == 61) && buf[n + 1] &&
++            valid_channel(buf[n + 2])) {
++            s->channel = buf[n + 2];
++        }
++        n += 2 + buf[n + 1];
++    }
++    if (!s->channel) {
++        s->channel = 1;
++    }
++    if (n > 38) {
++        memcpy(s->ad, buf, n);
++        s->ad_len = n;
++        peer_beacon(s);
++    }
++}
++
++static void rtw_scan(Rtw88 *s)
++{
++    static const uint8_t done[] = { 0xff, 0, 3, 4, 0, 0, 0, 0 };
++
++    for (unsigned i = 0; i < s->air.count; i++) {
++        rtw_beacon(s, &s->air.ap[i]);
++    }
++    rtw_rx(s, done, sizeof(done), 0, 0);
++}
++
++static AccessPoint *rtw_find_ap(Rtw88 *s, const uint8_t *mac)
++{
++    for (unsigned i = 0; i < s->air.count; i++) {
++        if (!memcmp(mac, s->air.ap[i].mac, 6)) {
++            return &s->air.ap[i];
++        }
++    }
++    return NULL;
++}
++
++static void rtw_tuned(void *opaque)
++{
++    Rtw88 *s = opaque;
++
++    if ((s->pci && !(s->regs[0xb0] & 1)) || s->regs[0x100] == 0xea) {
++        return;
++    }
++
++    for (unsigned i = 0; i < s->air.count; i++) {
++        const AccessPoint *ap = &s->air.ap[i];
++        if (ap->channel == s->channel) {
++            rtw_beacon(s, ap);
++        }
++    }
++    rtw_irq(s);
++}
++
++static void rtw_heartbeat(void *opaque)
++{
++    Rtw88 *s = opaque;
++    AccessPoint *ap = rtw_find_ap(s, s->bssid);
++
++    if (ap) {
++        rtw_beacon(s, ap);
++        rtw_irq(s);
++        timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 102);
++    }
++}
++
++static const uint8_t llc_hdr[] = { 0xaa, 0xaa, 3, 0, 0, 0 };
++
++static ssize_t rtw_receive(NetClientState *nc, const uint8_t *frame, size_t len)
++{
++    Rtw88 *s = qemu_get_nic_opaque(nc);
++    AccessPoint *ap = rtw_find_ap(s, s->bssid);
++    uint8_t pkt[2400] = { 8, 2 };
++
++    if (!ap || (ap->security != OPEN_AP && !s->authorized) || len < 14 ||
++        len > sizeof(pkt) - 22 ||
++        (!(frame[0] & 1) && memcmp(frame, s->station, 6))) {
++        return len;
++    }
++    memcpy(pkt + 4, frame, 6);
++    memcpy(pkt + 10, ap->mac, 6);
++    memcpy(pkt + 16, frame + 6, 6);
++    stw_le_p(pkt + 22, s->seq++ << 4);
++    memcpy(pkt + 24, llc_hdr, sizeof(llc_hdr));
++    memcpy(pkt + 30, frame + 12, len - 12);
++    if (ap->security != OPEN_AP) {
++        if (ap->security == WEP_AP) {
++            if (len + 30 > sizeof(pkt)) {
++                return len;
++            }
++            pkt[1] |= 0x40;
++            memmove(pkt + 28, pkt + 24, len - 6);
++            stl_le_p(pkt + 24, ++s->rxpn & 0xffffff);
++            s->rx_cipher = strlen(ap->password) == 5 ? 1 : 5;
++            rtw_rx(s, pkt, len + 30, ap->channel, ap->signal);
++            rtw_irq(s);
++            return len;
++        }
++        s->rx_cipher = 4;
++        if (len + 38 > sizeof(pkt)) {
++            return len;
++        }
++        pkt[1] |= 0x40;
++        uint64_t pn = ++s->rxpn;
++        memmove(pkt + 32, pkt + 24, len - 6);
++        stw_le_p(pkt + 24, pn);
++        pkt[26] = 0;
++        pkt[27] = 0x20 | ((frame[0] & 1) ? 0x40 : 0);
++        stl_le_p(pkt + 28, pn >> 16);
++        rtw_rx(s, pkt, len + 38, ap->channel, ap->signal);
++    } else {
++        rtw_rx(s, pkt, len + 22, ap->channel, ap->signal);
++    }
++    rtw_irq(s);
++    return len;
++}
++
++static NetClientInfo rtw_net = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = rtw_receive,
++};
++
++static void rtw_auth_close(Rtw88 *s)
++{
++    if (s->auth_fd >= 0) {
++        qemu_set_fd_handler(s->auth_fd, NULL, NULL, NULL);
++        close(s->auth_fd);
++        s->auth_fd = -1;
++    }
++    s->authorized = false;
++    s->rxpn = 0;
++}
++
++static void rtw_auth_send(Rtw88 *s, uint8_t kind, const uint8_t *data,
++                          size_t length)
++{
++    uint8_t msg[4097];
++    if (s->auth_fd < 0 || length > sizeof(msg) - 7) {
++        return;
++    }
++    msg[0] = kind;
++    if (kind == 2) {
++        memcpy(msg + 1, s->station, 6);
++    }
++    unsigned off = kind == 2 ? 7 : 1;
++    memcpy(msg + off, data, length);
++    send(s->auth_fd, msg, off + length, MSG_NOSIGNAL);
++}
++
++static void rtw_auth_read(void *opaque)
++{
++    Rtw88 *s = opaque;
++    AccessPoint *ap = rtw_find_ap(s, s->bssid);
++    uint8_t buf[2400], rx[2450] = { 0 };
++    ssize_t size = recv(s->auth_fd, buf, sizeof(buf), 0);
++    size_t n = 0;
++
++    if (size < 0 && (errno == EAGAIN || errno == EINTR)) {
++        return;
++    }
++    if (size <= 0 || !ap) {
++        rtw_auth_close(s);
++        return;
++    }
++    if (buf[0] == 1 && size >= 25) {
++        memcpy(rx, buf + 1, size - 1);
++        n = size - 1;
++        rtw_auth_send(s, 3, rx, n);
++        if ((rx[0] == 0x10 || rx[0] == 0x30) && n == 30) {
++            n += beacon_ies(rx + n, ap, true);
++        }
++    } else if (buf[0] == 2 && size >= 5) {
++        rx[0] = 8;
++        rx[1] = 2;
++        memcpy(rx + 4, s->station, 6);
++        memcpy(rx + 10, ap->mac, 6);
++        memcpy(rx + 16, ap->mac, 6);
++        memcpy(rx + 24, llc_hdr, 6);
++        stw_be_p(rx + 30, 0x888e);
++        memcpy(rx + 32, buf + 1, size - 1);
++        n = size + 31;
++    } else if ((buf[0] == 4 || buf[0] == 5) && size == 7 &&
++               !memcmp(s->station, buf + 1, 6)) {
++        s->authorized = buf[0] == 4;
++        return;
++    }
++    if (n) {
++        stw_le_p(rx + 22, s->seq++ << 4);
++        rtw_rx(s, rx, n + 4, ap->channel, ap->signal);
++        rtw_irq(s);
++    }
++}
++
++static void rtw_auth_start(Rtw88 *s, AccessPoint *ap, const uint8_t *sta)
++{
++#if defined(__linux__) && GLIB_CHECK_VERSION(2, 68, 0)
++    int sock[2], dest = 3, cfg;
++    const char *args[] = {
++        "/usr/lib/kvm/rtw88-ap", "/proc/self/fd/0", NULL,
++    };
++    g_autofree char *mac = qemu_mac_strdup_printf(ap->mac);
++    g_autoptr(GString) text = g_string_new(NULL);
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++
++    if (s->auth_fd >= 0 && !memcmp(s->station, sta, 6) &&
++        !memcmp(s->bssid, ap->mac, 6)) {
++        return;
++    }
++    if (now < s->next_start) {
++        return;
++    }
++    s->next_start = now + 500;
++    rtw_auth_close(s);
++    g_string_append_printf(text,
++        "driver=rtw88\ninterface=wifi\nbssid=%s\nhw_mode=%c\n"
++        "channel=%d\nssid2=", mac, ap->channel <= 14 ? 'g' : 'a', ap->channel);
++    for (unsigned i = 0; ap->ssid[i]; i++) {
++        g_string_append_printf(text, "%02x", (uint8_t)ap->ssid[i]);
++    }
++    g_string_append(text, "\n");
++    if (ap->security == WEP_AP) {
++        g_string_append(text, "wep_default_key=0\nwep_key0=");
++        for (unsigned i = 0; ap->password[i]; i++) {
++            g_string_append_printf(text, "%02x", (uint8_t)ap->password[i]);
++        }
++        g_string_append(text, "\n");
++    } else {
++        g_string_append_printf(text, "wpa_passphrase=%s\n", ap->password);
++        if (ap->security == WPA_AP) {
++            g_string_append(text, "wpa=1\nwpa_key_mgmt=WPA-PSK\n"
++                                  "wpa_pairwise=CCMP\n");
++        } else {
++            g_string_append(text, "wpa=2\nrsn_pairwise=CCMP\n");
++            if (ap->security == WPA3_AP) {
++                g_string_append(text, "wpa_key_mgmt=SAE\nieee80211w=2\n");
++            } else if (ap->security == MIXED_AP) {
++                g_string_append(text, "wpa_key_mgmt=WPA-PSK SAE\n"
++                                      "ieee80211w=1\n");
++            } else {
++                g_string_append(text, "wpa_key_mgmt=WPA-PSK\n");
++            }
++        }
++    }
++    cfg = memfd_create("rtw88-ap", MFD_CLOEXEC);
++    if (cfg < 0) {
++        return;
++    }
++    if (write(cfg, text->str, text->len) != text->len ||
++        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock)) {
++        close(cfg);
++        return;
++    }
++    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++    bool ok = g_spawn_async_with_pipes_and_fds(NULL, args, NULL,
++        G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, cfg, -1, -1, &sock[1], &dest,
++        1, NULL, NULL, NULL, NULL, NULL);
++    close(cfg);
++    close(sock[1]);
++    G_GNUC_END_IGNORE_DEPRECATIONS
++    if (!ok) {
++        close(sock[0]);
++        return;
++    }
++    s->auth_fd = sock[0];
++    fcntl(sock[0], F_SETFL, O_NONBLOCK);
++    qemu_set_fd_handler(sock[0], rtw_auth_read, NULL, s);
++    memcpy(s->station, sta, 6);
++    memcpy(s->bssid, ap->mac, 6);
++    timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
++#endif
++}
++
++static void rtw_frame(Rtw88 *s, const uint8_t *frame, size_t len)
++{
++    uint8_t resp[180] = { 0 };
++    AccessPoint *ap;
++    unsigned n = 0;
++
++    if (len < 24) {
++        return;
++    }
++    ap = rtw_find_ap(s, frame + 4);
++    if (!ap) {
++        peer_send(s, frame, len);
++    }
++    if (frame[0] == 0x40) {
++        /* Directed probes may disclose a hidden SSID to the requester. */
++        if (len < 26 || frame[24] || frame[25] > len - 26) {
++            return;
++        }
++        if (frame[4] == 0xff && !frame[25]) {
++            rtw_tuned(s);
++            return;
++        }
++        if (frame[4] == 0xff) {
++            for (unsigned i = 0; i < s->air.count; i++) {
++                AccessPoint *a = &s->air.ap[i];
++                if (a->channel == s->channel && strlen(a->ssid) == frame[25] &&
++                    !memcmp(a->ssid, frame + 26, frame[25])) {
++                    ap = a;
++                    break;
++                }
++            }
++        }
++        if (!ap || (ap->hidden && !frame[25]) ||
++            (frame[25] && (frame[25] != strlen(ap->ssid) ||
++                           memcmp(ap->ssid, frame + 26, frame[25])))) {
++            return;
++        }
++    } else if (!ap) {
++        return;
++    } else if (ap->security != OPEN_AP) {
++        if (frame[0] == 0xb0 && len >= 30 && frame[26] == 1) {
++            rtw_auth_start(s, ap, frame + 10);
++        }
++        if (s->auth_fd < 0 || memcmp(s->station, frame + 10, 6) ||
++            memcmp(s->bssid, ap->mac, 6)) {
++            return;
++        }
++        if (frame[0] == 0xc0 || frame[0] == 0xa0) {
++            rtw_auth_close(s);
++            memset(s->bssid, 0, 6);
++            timer_del(s->beacon);
++            return;
++        }
++        if (!(frame[0] & 0x0c)) {
++            rtw_auth_send(s, 1, frame, len);
++            return;
++        }
++        unsigned off = frame[0] == 0x88 ? 26 : 24;
++        /* WPA group-key replies can already carry an IV before LLC. */
++        if (frame[1] & 0x40) {
++            off += ap->security == WEP_AP ? 4 : 8;
++        }
++        if (len >= off + 8 && !memcmp(frame + off, llc_hdr, sizeof(llc_hdr)) &&
++            lduw_be_p(frame + off + 6) == 0x888e) {
++            rtw_auth_send(s, 2, frame + off + 8, len - off - 8);
++            return;
++        }
++        if (ap->security == WEP_AP) {
++            unsigned keylen = strlen(ap->password);
++            uint16_t ctrl = lduw_le_p(s->cam[0]);
++            if (!(ctrl & 0x8000) ||
++                ((ctrl >> 2) & 7) != (keylen == 5 ? 1 : 5) ||
++                memcmp(s->cam[0] + 8, ap->password, keylen)) {
++                return;
++            }
++        }
++        if (!s->authorized || !(frame[1] & 0x40)) {
++            return;
++        }
++    }
++    memcpy(resp + 4, frame + 10, 6);
++    memcpy(resp + 10, ap->mac, 6);
++    memcpy(resp + 16, ap->mac, 6);
++    stw_le_p(resp + 22, s->seq++ << 4);
++    switch (frame[0]) {
++    case 0xb0: /* Open authentication */
++        if (len < 30 || lduw_le_p(frame + 24) || frame[26] != 1) {
++            return;
++        }
++        resp[0] = 0xb0;
++        resp[26] = 2;
++        n = 30;
++        break;
++    case 0x00: /* Association request */
++    case 0x20: /* Reassociation request */
++        resp[0] = frame[0] + 0x10;
++        stw_le_p(resp + 24, 0x401);
++        stw_le_p(resp + 28, 0xc001);
++        n = 30 + beacon_ies(resp + 30, ap, true);
++        rtw_auth_close(s);
++        memcpy(s->bssid, ap->mac, 6);
++        memcpy(s->station, frame + 10, 6);
++        timer_mod(s->beacon, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 50);
++        break;
++    case 0xc0:
++    case 0xa0:
++        memset(s->bssid, 0, 6);
++        return;
++    case 0x40:
++        resp[0] = 0x50;
++        stq_le_p(resp + 24, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++        stw_le_p(resp + 32, 100);
++        stw_le_p(resp + 34, ap->security == OPEN_AP ? 0x401 : 0x411);
++        n = 36 + beacon_ies(resp + 36, ap, true);
++        break;
++    case 0x08:
++    case 0x88: {
++        unsigned off = frame[0] == 0x88 ? 26 : 24;
++        uint8_t eth[2400];
++        if (frame[1] & 0x40) {
++            off += ap->security == WEP_AP ? 4 : 8;
++        }
++
++        if ((frame[1] & 3) != 1 || len < off + 8 || len > sizeof(eth) ||
++            memcmp(s->bssid, ap->mac, 6) || memcmp(frame + 10, s->station, 6) ||
++            memcmp(frame + off, llc_hdr, sizeof(llc_hdr))) {
++            return;
++        }
++        memcpy(eth, frame + 16, 6);
++        memcpy(eth + 6, frame + 10, 6);
++        memcpy(eth + 12, frame + off + 6, len - off - 6);
++        qemu_send_packet(qemu_get_queue(s->nic), eth, len - off + 6);
++        return;
++    }
++    default:
++        return;
++    }
++    rtw_rx(s, resp, n + 4, ap->channel, ap->signal);
++}
++
++static void rtw_reports(void *opaque)
++{
++    Rtw88 *s = opaque;
++
++    while (s->pending_reports) {
++        unsigned sn = ctz64(s->pending_reports);
++        uint8_t status[10] = { 3, 0, 0, 0, 0, 0, 0, 0, sn << 2 };
++
++        s->pending_reports &= ~BIT_ULL(sn);
++        rtw_rx(s, status, sizeof(status), 0, 0);
++    }
++    rtw_irq(s);
++}
++
++static void rtw_queue_report(Rtw88 *s, uint8_t seq)
++{
++    /*
++     * rtw88 enqueues the skb on TX completion. Deliver CCX separately
++     * so the driver can process the completion before the report.
++     */
++    if (!s->pending_reports) {
++        timer_mod(s->tx_report, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 5);
++    }
++    s->pending_reports |= BIT_ULL(seq >> 2);
++}
++
++static void old_tx(Rtw88 *s, unsigned bits)
++{
++    static const int bases[] = { 0x338, 0x330, 0x328, 0x320, 0x318 };
++    uint8_t *r = s->regs;
++    PCIDevice *pci = s->pci;
++
++    for (unsigned q = 0; q < ARRAY_SIZE(bases); q++) {
++        if (!(bits & (q == 4 ? 64 : 1 << q))) {
++            continue;
++        }
++        dma_addr_t base = rtw_dma32(r + bases[q]);
++        dma_addr_t cursor = s->txptr[q] ? s->txptr[q] : base;
++        for (int i = 0; cursor && i < 256; i++) {
++            uint8_t bd[64], frame[2400];
++            unsigned len;
++
++            if (pci_dma_read(pci, cursor, bd, sizeof(bd)) != MEMTX_OK ||
++                !(bd[3] & 0x80)) {
++                break;
++            }
++            len = lduw_le_p(bd + 28);
++            if (len <= sizeof(frame) &&
++                pci_dma_read(pci, rtw_dma32(bd + 40), frame, len) == MEMTX_OK) {
++                rtw_frame(s, frame, len);
++            }
++            if (bd[10] & 8) {
++                s->pci_reports[q == 4 ? 4 : 3 - q] |= BIT_ULL(bd[24] >> 2);
++            }
++            bd[3] &= ~0x80;
++            if (pci_dma_write(pci, cursor + 3, bd + 3, 1) != MEMTX_OK) {
++                break;
++            }
++            cursor = rtw_dma32(bd + 48);
++            r[0xb4] |= q == 4 ? 64 : 1 << (5 - q);
++        }
++        s->txptr[q] = cursor;
++    }
++}
++
++static void rtw_tx(Rtw88 *s, unsigned q)
++{
++    static const uint16_t regs[] = { 0x318, 0x320, 0x328, 0x330, 0x310 };
++    static const uint16_t sizes[] = { 0x384, 0x386, 0x388, 0x38a, 0x380 };
++    PCIDevice *pci = s->pci;
++    uint8_t *r = s->regs, *idx = r + 0x3a0 + 4 * q;
++    unsigned count = lduw_le_p(r + sizes[q]) & 0xfff;
++    unsigned end = lduw_le_p(idx);
++    unsigned pos = lduw_le_p(idx + 2);
++    dma_addr_t base = rtw_dma32(r + regs[q]);
++    uint8_t bd[16], desc[32], frame[2400];
++
++    if (!base || pos >= count || end >= count) {
++        return;
++    }
++    for (; pos != end; pos = (pos + 1) % count) {
++        size_t len;
++        if (pci_dma_read(pci, base + pos * 16, bd, sizeof(bd)) != MEMTX_OK) {
++            break;
++        }
++        len = lduw_le_p(bd + 8);
++        if (len > sizeof(frame) ||
++            pci_dma_read(pci, rtw_dma32(bd + 4), desc,
++                         sizeof(desc)) != MEMTX_OK ||
++            pci_dma_read(pci, rtw_dma32(bd + 12), frame, len) != MEMTX_OK) {
++            continue;
++        }
++
++        rtw_frame(s, frame, len);
++        if (desc[10] & 8) {
++            s->pci_reports[q] |= BIT_ULL(desc[24] >> 2);
++        }
++    }
++    stw_le_p(idx + 2, pos);
++    r[0xb4] |= 1 << (q + 2);
++}
++
++static void rtw_fw_cmd(Rtw88 *s, const uint8_t *cmd)
++{
++    if (lduw_le_p(cmd + 2) == 0xe) {
++        /* IQK completion: RF_DTXLOK on path A, or RPT_CIP on 8822C. */
++        if (s->id == 0xc821 || s->id == 0xb822) {
++            stl_le_p(s->regs + 0x2820, 0xabcde);
++        } else {
++            s->regs[0x2d9c] = 0xaa;
++        }
++    }
++    if (lduw_le_p(cmd + 2) == 0x19 && (cmd[8] & 1)) {
++        rtw_scan(s);
++    }
++}
++
++static void rtw_h2c(Rtw88 *s)
++{
++    PCIDevice *pci = s->pci;
++    uint8_t *r = s->regs;
++    unsigned count = lduw_le_p(r + 0x1328) & 0xfff;
++    unsigned end = lduw_le_p(r + 0x132c);
++    unsigned pos = lduw_le_p(r + 0x132e);
++    dma_addr_t base = rtw_dma32(r + 0x1320);
++    uint8_t bd[16], cmd[9];
++
++    if (!base || pos >= count || end >= count) {
++        return;
++    }
++    for (; pos != end; pos = (pos + 1) % count) {
++        if (pci_dma_read(pci, base + pos * 16, bd, 16) != MEMTX_OK ||
++            lduw_le_p(bd + 8) < sizeof(cmd) ||
++            pci_dma_read(pci, rtw_dma32(bd + 12), cmd,
++                         sizeof(cmd)) != MEMTX_OK) {
++            break;
++        }
++        rtw_fw_cmd(s, cmd);
++    }
++    stw_le_p(r + 0x132e, pos);
++    r[0x10be] |= 1;
++}
++
++/* rtw88/ps.c: rtw_power_mode_change polls CPWM bit 7 for each ACK. */
++static void rtw_power_ack(uint8_t *cpwm, uint8_t request)
++{
++    if (request & BIT(6)) {
++        *cpwm = ((*cpwm ^ BIT(7)) & BIT(7)) | (request & 0x3f);
++    }
++}
++
++static void rtw_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    Rtw88 *s = opaque;
++    uint8_t *r = s->regs;
++    if (s->pci && addr == 0xb4) {
++        /* The driver acknowledges each TX queue before retiring its skbs. */
++        for (unsigned q = 0; q < ARRAY_SIZE(s->pci_reports); q++) {
++            if (val & r[0xb4] & BIT(q + 2)) {
++                s->pending_reports |= s->pci_reports[q];
++                s->pci_reports[q] = 0;
++            }
++        }
++    }
++    if (addr == 0xb4 || addr == 0xbc || addr == 0x10bc) {
++        val = ldn_le_p(r + addr, size) & ~val;
++    }
++    stn_le_p(r + addr, size, val);
++    /* After TX processing, rtw88 unmasks interrupts and can match CCX. */
++    if (s->pci && addr == 0xb0 && (val & 1) && s->pending_reports) {
++        rtw_reports(s);
++    }
++    if (size == 1 && s->pci && addr == 0x3d9) {
++        rtw_power_ack(r + 0x3da, val);
++    } else if (size == 1 && s->usb && addr == 0xfe58) {
++        rtw_power_ack(r + 0xfe57, val);
++    }
++    if (s->legacy && addr == 0x300 && size == 2) {
++        old_tx(s, val);
++    }
++    if (s->legacy && addr == 0x340) {
++        timer_del(s->tune);
++        timer_del(s->beacon);
++        s->rx_index = 0;
++        memset(s->txptr, 0, sizeof(s->txptr));
++    }
++    /* CAM command and content registers, see rtw88/sec.c. */
++    if (addr <= 0x673 && addr + size > 0x673) {
++        unsigned cmd = ldl_le_p(r + 0x670);
++        unsigned index = (cmd >> 3) & 31;
++        if (cmd & (1U << 30)) {
++            memset(s->cam, 0, sizeof(s->cam));
++        } else if ((cmd & (1U << 16)) && index < 4) {
++            memcpy(s->cam[index] + (cmd & 7) * 4, r + 0x674, 4);
++        }
++        r[0x673] &= ~0x80;
++    }
++    r[0x1cc] = 0;
++    r[0x1e7] |= 1;
++    if (addr == 0x39c) {
++        s->tag = 0;
++        memset(r + 0x3a0, 0, 28);
++        memset(r + 0x132c, 0, 4);
++    }
++    if (s->pci && addr >= 0x3a0 && addr <= 0x3b0 && !(addr & 3)) {
++        rtw_tx(s, (addr - 0x3a0) / 4);
++    }
++    if (s->pci && addr == 0x132c) {
++        rtw_h2c(s);
++    }
++    if (addr >= 0x1d0 && addr <= 0x1dc && !(addr & 3)) {
++        if ((val & 0x1ff) == 0x59) {
++            uint8_t density[8] = { 0x38, 0, s->air.count };
++            rtw_rx(s, density, sizeof(density), 0, 0);
++        } else if (size == 4 && (val & 0x7fff) == 0x20) {
++            /*
++             * SET_PWR_MODE active: clear TCR power management and send
++             * C2H_WLAN_RFON for drivers using the event-based LPS check.
++             */
++            uint8_t rfon[8] = { 0x32 };
++
++            r[0x604] &= ~BIT(7);
++            rtw_rx(s, rfon, sizeof(rfon), 0, 0);
++        }
++    }
++    rtw_irq(s);
++    if (addr < 0x34 && addr + size > 0x33 && !(r[0x33] & 0x80)) {
++        unsigned off = lduw_le_p(r + 0x31) & 0x3ff;
++        r[0x30] = off < sizeof(s->efuse) ? s->efuse[off] : 0xff;
++        r[0x33] |= 0x80;
++    }
++    if (r[0x3f2] & 3) {
++        unsigned ctrl = lduw_le_p(r + 0x3f0);
++        unsigned index = ctrl & 0xffc;
++        for (int i = 0; i < 4; i++) {
++            if ((r[0x3f2] & 1) && (ctrl & (0x1000 << i))) {
++                s->dbi[index + i] = r[0x3e8 + i];
++            }
++            r[0x3ec + i] = s->dbi[index + i];
++        }
++        r[0x3f2] = 0;
++    }
++    r[0x3f8] &= ~0x20;
++    if (s->id == 0x8812 && addr <= 0x983 && addr + size > 0x983) {
++        /* RTL8812A waits for IQK completion on both RF paths. */
++        if (r[0x983] == 0xfa || r[0x983] == 0xf8) {
++            for (unsigned i = 0xd01; i <= 0xd41; i += 0x40) {
++                r[i] = deposit32(r[i], 2, 1, r[0x983] == 0xf8);
++            }
++        }
++    }
++    if (s->id == 0xb703 && addr <= 0xe4b && addr + size > 0xe4b) {
++        /* RTL8723CS uses the 8703B IQK trigger and ready registers. */
++        if (r[0xe4b] == 0xf9 || r[0xe4b] == 0xf8) {
++            stl_le_p(r + 0xe90, r[0xe4b] == 0xf8);
++        }
++    }
++    if (s->id == 0x8813 && addr == 0x1b00 && (val & 1)) {
++        /* RTL8814A polls the command bit for LOK, TX IQK and RX IQK. */
++        r[0x1b00] &= ~1;
++    } else if (addr == 0x1b00 && (val & 1)) {
++        r[0x2d9c] = 0x55;
++    }
++    if (addr == 0x1b10 && !(val & 0xff)) {
++        r[0x2d9c] = 0;
++    }
++    if (addr == 0x1bfc) {
++        stl_le_p(r + 0x1bfc, 0x84000000);
++    }
++    if (size == 4 && (addr == 0xc90 || addr == 0x840) &&
++        ((val >> 20) & 0xff) == 0x18 && valid_channel(val & 0xff) &&
++        (!single_band(s) || (val & 0xff) <= 14)) {
++        s->channel = val;
++        timer_mod(s->tune, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 4);
++    }
++    if (s->id != 0xc822 && size == 4 && (addr == 0xc90 || addr == 0xe90)) {
++        unsigned base = addr == 0xc90 ? 0x2800 : 0x2c00;
++        stl_le_p(r + base + ((val >> 20) & 255) * 4, val & 0xfffff);
++    }
++    r[0x1e3] &= ~0xc0;
++    r[0x7c3] |= 0x20;
++    r[0x1703] |= 0x20;
++    if (r[5] & 2) {
++        timer_del(s->tune);
++        timer_del(s->beacon);
++        memset(s->bssid, 0, 6);
++        r[0x100] = 0xea;
++        stw_le_p(r + 0x80, 0);
++    } else if (r[5] & 1) {
++        r[0x100] = 0;
++    }
++    if (addr == 0x18b8 || addr == 0x41b8 ||
++        addr == 0x18d4 || addr == 0x41d4) {
++        unsigned base = (addr < 0x4000 ? 0x2800 : 0x4500);
++        unsigned offset = base + ((addr & 0xff) == 0xb8 ? 0 : 0x2c);
++        uint8_t iq = (r[addr + 7] >> 4) | (r[addr + 8] << 4);
++        stl_le_p(r + offset + 8, 0x7fff86);
++        stl_le_p(r + offset + 0x24, (uint32_t)iq << 19);
++    }
++    r[5] &= ~3;
++    r[6] |= 2;
++    r[0x120b] &= ~0x80;
++    /*
++     * TX runs synchronously. Report all reserved priority pages available
++     * to rtw88/mac.c when flushing queues during scans and key changes.
++     */
++    if (addr >= 0x200 && addr < 0x240) {
++        if (s->id == 0x8812 || s->id == 0x8821 || single_band(s)) {
++            r[0x204] = r[0x200];
++            r[0x205] = r[0x201];
++            r[0x215] = r[0x214];
++            r[0x217] = r[0x216];
++        } else {
++            for (unsigned i = 0x230; i < 0x240; i += 4) {
++                stw_le_p(r + i + 2, lduw_le_p(r + i));
++            }
++        }
++    }
++    r[0x208] &= ~1;
++    if (s->id == 0x8812 || s->id == 0x8821 || single_band(s)) {
++        if (r[0x80] & 2) {
++            r[0x80] |= 0xc4;
++        }
++        r[0x226] &= ~1;
++    }
++    if (r[0x81] & 0x40) {
++        r[0x81] |= 0x80;
++    }
++    if (r[0x1a0] == 0xfd) {
++        r[0x1a0] = 0x19;
++    }
++    if (r[0x383] & 0x10) {
++        if (s->pci && s->peers.peer_fd >= 0) {
++            uint8_t bd[16], buf[1024];
++            dma_addr_t dma = rtw_dma32(r + 0x308);
++            if (dma && pci_dma_read(s->pci, dma, bd, 16) == MEMTX_OK) {
++                unsigned length = MIN(sizeof(buf), lduw_le_p(bd + 8));
++                dma = rtw_dma32(bd + 12);
++                if (pci_dma_read(s->pci, dma, buf, length) == MEMTX_OK) {
++                    peer_reserved(s, buf, length);
++                }
++            }
++        }
++        r[0x383] &= ~0x10;
++        if (!s->legacy && !single_band(s)) {
++            r[0x205] |= 0x80;
++        }
++        r[0x20a] |= 1;
++    }
++}
++
++static const MemoryRegionOps rtw_ops = {
++    .read = rtw_read,
++    .write = rtw_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void rtw_net_init(Rtw88 *s, DeviceState *dev, unsigned mac_offset)
++{
++    uint8_t map[0x180];
++    unsigned pos = 0;
++
++    if (single_band(s)) {
++        unsigned count = 0;
++        for (unsigned i = 0; i < s->air.count; i++) {
++            if (s->air.ap[i].channel <= 14) {
++                s->air.ap[count++] = s->air.ap[i];
++            }
++        }
++        s->air.count = count;
++    }
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    memset(map, 0xff, sizeof(map));
++    map[0xca] = s->id == 0xb822 ? 3 : 0;
++    map[8] = map[0xe] = 0;
++    memcpy(map + mac_offset, s->conf.macaddr.a, 6);
++    memset(s->efuse, 0xff, sizeof(s->efuse));
++    for (unsigned off = 0; off < sizeof(map); off += 8) {
++        if (ldq_le_p(map + off) == UINT64_MAX) {
++            continue;
++        }
++        unsigned idx = off / 8;
++        if (idx < 16) {
++            s->efuse[pos++] = idx << 4;
++        } else {
++            s->efuse[pos++] = (idx << 5) | 15;
++            s->efuse[pos++] = (idx >> 3) << 4;
++        }
++        memcpy(s->efuse + pos, map + off, 8);
++        pos += 8;
++    }
++    s->nic = qemu_new_nic(&rtw_net, &s->conf, object_get_typename(OBJECT(dev)),
++                          dev->id, &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++    s->announce = timer_new_ms(QEMU_CLOCK_VIRTUAL, peer_beacon, s);
++    s->tx_report = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_reports, s);
++    s->tune = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_tuned, s);
++    s->beacon = timer_new_ms(QEMU_CLOCK_VIRTUAL, rtw_heartbeat, s);
++}
++
++static void rtw_realize(PCIDevice *pci, Error **errp)
++{
++    Rtw88 *s = &RTW_PCI(pci)->radio;
++    s->pci = pci;
++    static const struct {
++        const char *name;
++        uint16_t id;
++    } chips[] = {
++        { "8822ce", 0xc822 }, { "8822be", 0xb822 }, { "8821ce", 0xc821 },
++        { "8814ae", 0x8813 }, { "8812ae", 0x8812 }, { "8821ae", 0x8821 },
++        { "8723de", 0xd723 },
++    };
++    unsigned i;
++
++    for (i = 0; i < ARRAY_SIZE(chips); i++) {
++        if (!s->chip || !strcmp(s->chip, chips[i].name)) {
++            s->id = chips[i].id;
++            s->legacy = s->id == 0x8812 || s->id == 0x8821;
++            pci_set_word(pci->config + PCI_DEVICE_ID, chips[i].id);
++            break;
++        }
++    }
++    if (i == ARRAY_SIZE(chips)) {
++        error_setg(errp, "Unknown RTW88 PCIe chipset %s", s->chip);
++        return;
++    }
++    pci_config_set_interrupt_pin(pci->config, 1);
++    pcie_endpoint_cap_init(pci, 0x70);
++    if (msi_init(pci, 0x50, 1, true, false, errp) < 0) {
++        return;
++    }
++    memory_region_init_io(&s->mmio, OBJECT(pci), &rtw_ops, s, TYPE_RTW_PCI,
++                          sizeof(s->regs));
++    if (!group_init(&s->peers, "wifi", peer_read, s, errp)) {
++        return;
++    }
++    rtw_net_init(s, DEVICE(pci), s->id == 0xc822 ? 0x120 : 0xd0);
++    pci_register_bar(pci, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++}
++
++static void rtw_net_exit(Rtw88 *s)
++{
++    rtw_auth_close(s);
++    g_queue_clear_full(&s->incoming, (GDestroyNotify)g_byte_array_unref);
++    group_close(&s->peers);
++    timer_free(s->announce);
++    timer_free(s->tx_report);
++    timer_free(s->tune);
++    timer_free(s->beacon);
++    qemu_del_nic(s->nic);
++}
++
++static void rtw_exit(PCIDevice *pci)
++{
++    rtw_net_exit(&RTW_PCI(pci)->radio);
++    msi_uninit(pci);
++    pcie_cap_exit(pci);
++}
++
++static const Property rtw_props[] = {
++    DEFINE_PROP_STRING("chip", RtwPCI, radio.chip),
++    DEFINE_PROP_STRING("group", RtwPCI, radio.peers.group),
++    DEFINE_NIC_PROPERTIES(RtwPCI, radio.conf),
++};
++
++static const VMStateDescription vmstate_rtw = {
++    .name = TYPE_RTW_PCI,
++    .unmigratable = true,
++};
++
++static void rtw_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    object_class_property_add_str(klass, "air", get_air, set_air);
++    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
++    pc->vendor_id = 0x10ec;
++    pc->device_id = 0xc822;
++    pc->class_id = PCI_CLASS_NETWORK_OTHER;
++    pc->realize = rtw_realize;
++    pc->exit = rtw_exit;
++    dc->vmsd = &vmstate_rtw;
++    device_class_set_legacy_reset(dc, rtw_reset);
++    device_class_set_props(dc, rtw_props);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static void rtw_init(Object *obj)
++{
++    radio(obj)->peers.peer_fd = -1;
++    radio(obj)->auth_fd = -1;
++    default_air(&radio(obj)->air);
++}
++
++static const USBDescStrings usb_str = {
++    [1] = "Realtek",
++    [2] = "802.11 WLAN Adapter",
++    [3] = "RTW88",
++};
++
++static const USBDescDevice usb_high = {
++    .bcdUSB = 0x200,
++    .bMaxPacketSize0 = 64,
++    .bNumConfigurations = 1,
++    .confs = (USBDescConfig[]) {{
++        .bNumInterfaces = 1, .bConfigurationValue = 1,
++        .bmAttributes = 0x80, .bMaxPower = 250, .nif = 1,
++        .ifs = (USBDescIface[]) {{
++            .bNumEndpoints = 5, .bInterfaceClass = 0xff,
++            .bInterfaceSubClass = 0xff, .bInterfaceProtocol = 0xff,
++            .eps = (USBDescEndpoint[]) {
++                { .bEndpointAddress = 0x81, .bmAttributes = 2,
++                  .wMaxPacketSize = 512 },
++                { .bEndpointAddress = 2, .bmAttributes = 2,
++                  .wMaxPacketSize = 512 },
++                { .bEndpointAddress = 3, .bmAttributes = 2,
++                  .wMaxPacketSize = 512 },
++                { .bEndpointAddress = 4, .bmAttributes = 2,
++                  .wMaxPacketSize = 512 },
++                { .bEndpointAddress = 0x85, .bmAttributes = 3,
++                  .wMaxPacketSize = 64, .bInterval = 4 },
++            }
++        } }
++    } }
++};
++
++static void rtw_usb_control(USBDevice *dev, USBPacket *pkt, int req,
++                            int value, int index, int length, uint8_t *data)
++{
++    Rtw88 *s = &RTW_USB(dev)->radio;
++
++    if (usb_desc_handle_control(dev, pkt, req, value, index, length,
++                                data) >= 0) {
++        return;
++    }
++    if (value < 0 || length <= 0 || value + length > sizeof(s->regs)) {
++        pkt->status = USB_RET_STALL;
++        return;
++    }
++    if (req == 0xc005) {
++        memcpy(data, s->regs + value, length);
++    } else if (req == 0x4005) {
++        if (length == 1 || length == 2 || length == 4) {
++            rtw_write(s, value, ldn_le_p(data, length), length);
++        } else if (value < 0x1000) {
++            memcpy(s->regs + value, data, length);
++        }
++    } else {
++        pkt->status = USB_RET_STALL;
++        return;
++    }
++    pkt->actual_length = length;
++}
++
++static void rtw_stream_tx(Rtw88 *s, const uint8_t *data, unsigned length)
++{
++    unsigned desc = (s->id == 0xc822 || s->id == 0xb822 || s->id == 0xc821)
++                    ? 48 : 40;
++    while (length >= desc) {
++        unsigned plen = lduw_le_p(data);
++        unsigned qsel = data[5] & 31;
++        unsigned offset = data[2] ? data[2] : desc;
++        unsigned next;
++
++        if (offset < desc || offset + plen > length) {
++            return;
++        }
++        if (qsel == 16) {
++            peer_reserved(s, data + offset, plen);
++            if (s->id != 0x8812 && s->id != 0x8821 && !single_band(s)) {
++                s->regs[0x205] |= 0x80;
++            }
++            s->regs[0x20a] |= 1;
++        } else if (qsel == 19 && plen >= 9) {
++            rtw_fw_cmd(s, data + offset);
++        } else {
++            rtw_frame(s, data + offset, plen);
++            if (data[10] & 8) {
++                rtw_queue_report(s, data[24]);
++            }
++        }
++        next = ROUND_UP(offset + plen, 8);
++        if (next >= length) {
++            break;
++        }
++        data += next;
++        length -= next;
++    }
++}
++
++static void rtw_usb_data(USBDevice *dev, USBPacket *pkt)
++{
++    Rtw88 *s = &RTW_USB(dev)->radio;
++    size_t len = pkt->iov.size;
++
++    if (pkt->pid == USB_TOKEN_IN) {
++        if (pkt->ep->nr != 1 || g_queue_is_empty(&s->incoming)) {
++            pkt->status = USB_RET_NAK;
++            return;
++        }
++        g_autoptr(GByteArray) msg = g_queue_pop_head(&s->incoming);
++        usb_packet_copy(pkt, msg->data, MIN(msg->len, len));
++    } else if (pkt->pid == USB_TOKEN_OUT && len <= 65536) {
++        g_autofree uint8_t *buf = g_malloc(len);
++        usb_packet_copy(pkt, buf, len);
++        rtw_stream_tx(s, buf, len);
++    } else {
++        pkt->status = USB_RET_STALL;
++    }
++}
++
++static void rtw_usb_realize(USBDevice *dev, Error **errp)
++{
++    RtwUSB *u = RTW_USB(dev);
++    Rtw88 *s = &u->radio;
++    static const struct {
++        const char *name;
++        uint16_t pid, id, mac;
++    } models[] = {
++        { "8822cu", 0xc82c, 0xc822, 0x157 },
++        { "8812cu", 0xc812, 0xc822, 0x157 },
++        { "8822bu", 0xb82c, 0xb822, 0x107 },
++        { "8812bu", 0xb812, 0xb822, 0x107 },
++        { "8821cu", 0xc821, 0xc821, 0x107 },
++        { "8811cu", 0xc811, 0xc821, 0x107 },
++        { "8723du", 0xd723, 0xd723, 0x107 },
++        { "8814au", 0x8813, 0x8813, 0xd8 },
++        { "8812au", 0x8812, 0x8812, 0xd7 },
++        { "8821au", 0x0821, 0x8821, 0x107 },
++        { "8811au", 0x0811, 0x8821, 0x107 },
++    };
++
++    for (unsigned i = 0; i < ARRAY_SIZE(models); i++) {
++        if (!s->chip || !strcmp(s->chip, models[i].name)) {
++            s->id = models[i].id;
++            s->usb = dev;
++            u->desc = (USBDesc) {
++                .id = { 0xbda, models[i].pid, 0x200, 1, 2, 3 },
++                .high = &usb_high, .str = usb_str,
++            };
++            dev->usb_desc = &u->desc;
++            usb_desc_create_serial(dev);
++            usb_desc_init(dev);
++            if (!group_init(&s->peers, "wifi", peer_read, s, errp)) {
++                return;
++            }
++            rtw_net_init(s, DEVICE(dev), models[i].mac);
++            rtw_reset(DEVICE(dev));
++            return;
++        }
++    }
++    error_setg(errp, "Unknown RTW88 USB chipset %s", s->chip);
++}
++
++static void rtw_usb_reset(USBDevice *dev)
++{
++    rtw_reset(DEVICE(dev));
++}
++
++static void rtw_usb_unrealize(USBDevice *dev)
++{
++    rtw_net_exit(&RTW_USB(dev)->radio);
++}
++
++static const Property usb_props[] = {
++    DEFINE_PROP_STRING("chip", RtwUSB, radio.chip),
++    DEFINE_PROP_STRING("group", RtwUSB, radio.peers.group),
++    DEFINE_NIC_PROPERTIES(RtwUSB, radio.conf),
++};
++
++static const VMStateDescription vmstate_usb_radio = {
++    .name = TYPE_RTW_USB, .unmigratable = true,
++};
++
++static const VMStateDescription vmstate_sd_radio = {
++    .name = TYPE_RTW_SD, .unmigratable = true,
++};
++
++static void rtw_usb_class_init(ObjectClass *klass, const void *data)
++{
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    object_class_property_add_str(klass, "air", get_air, set_air);
++    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
++    uc->product_desc = "RTW88 Wireless Adapter";
++    uc->realize = rtw_usb_realize;
++    uc->unrealize = rtw_usb_unrealize;
++    uc->handle_reset = rtw_usb_reset;
++    uc->handle_data = rtw_usb_data;
++    uc->handle_control = rtw_usb_control;
++    uc->handle_attach = usb_desc_attach;
++    dc->vmsd = &vmstate_usb_radio;
++    device_class_set_props(dc, usb_props);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static void sd_irq(RtwSD *sd)
++{
++    bool pending = sd->local[0x14] & 1 &&
++                   !g_queue_is_empty(&sd->radio.incoming);
++    SDBus *bus = SD_BUS(qdev_get_parent_bus(DEVICE(sd)));
++
++    sd->cccr[5] = pending ? 2 : 0;
++    sdbus_set_card_irq(bus, pending && (sd->cccr[4] & 3) == 3);
++}
++
++static uint8_t sd_byte(RtwSD *sd, unsigned fn, uint32_t addr, bool wr,
++                       uint8_t v)
++{
++    Rtw88 *s = &sd->radio;
++    uint8_t *l = sd->local;
++
++    if (!fn) {
++        if (addr >= sizeof(sd->cccr)) {
++            return 0xff;
++        }
++        if (wr && addr < 0x200) {
++            sd->cccr[addr] = v;
++            if (addr == 2) {
++                sd->cccr[3] = v & 2;
++            }
++            if (addr == 4) {
++                sd_irq(sd);
++            }
++        }
++        return sd->cccr[addr];
++    }
++    if (addr >= 0x10000) {
++        if (wr) {
++            rtw_write(s, addr & 0xffff, v, 1);
++        }
++        return s->regs[addr & 0xffff];
++    }
++    if (addr >= sizeof(sd->local)) {
++        return 0;
++    }
++    if (wr) {
++        l[addr] = v;
++        if (addr == 0x80) {
++            rtw_power_ack(l + 0x38, v);
++        }
++        if (addr == 0x14 || addr == 0x18) {
++            sd_irq(sd);
++        }
++        if (addr == 0x42) {
++            unsigned reg = lduw_le_p(l + 0x40);
++            unsigned size = (v & 2) ? 4 : (v & 1) ? 2 : 1;
++
++            if ((v & 8) && reg <= sizeof(s->regs) - 4) {
++                memcpy(l + 0x44, s->regs + reg, 4);
++            } else if ((v & 4) && reg <= sizeof(s->regs) - size) {
++                rtw_write(s, reg, ldn_le_p(l + 0x44, size), size);
++            }
++            l[0x42] |= 16;
++        }
++    }
++    switch (addr) {
++    case 0x86:
++        return (l[addr] & 1) ? 1 : 2;
++    case 0x18:
++        return !g_queue_is_empty(&s->incoming);
++    case 0x1e:
++        return s->id == 0xb723 ? 32 : 0;
++    case 0x1c ... 0x1d: {
++        GByteArray *pkt = g_queue_peek_head(&s->incoming);
++        return pkt ? pkt->len >> ((addr - 0x1c) * 8) : 0;
++    }
++    case 0x20 ... 0x2b:
++        return 0xff;
++    default:
++        return l[addr];
++    }
++}
++
++static size_t rtw_sd_cmd(SDState *card, SDRequest *req, uint8_t *resp,
++                         size_t respsz)
++{
++    RtwSD *sd = RTW_SD(card);
++    uint32_t a = req->arg, reply = 0;
++    unsigned fn = (a >> 28) & 7, addr = (a >> 9) & 0x1ffff;
++
++    if (respsz < 4) {
++        return 0;
++    }
++    switch (req->cmd) {
++    case 0:
++        sd->cccr[2] = sd->cccr[3] = sd->cccr[4] = 0;
++        sd_irq(sd);
++        return 0;
++    case 3:
++        reply = 0x10000 | 0x500;
++        break;
++    case 5:
++        reply = 0x90ff8000; /* ready, one I/O function, 2.7 to 3.6 V */
++        break;
++    case 7:
++    case 13:
++        reply = 0x900;
++        break;
++    case 52:
++        if (fn > 1) {
++            reply = 1 << 9;
++        } else {
++            reply = sd_byte(sd, fn, addr, a >> 31, a);
++        }
++        break;
++    case 53: {
++        unsigned count = a & 511;
++        unsigned blksz = lduw_le_p(sd->cccr + (fn ? 0x110 : 0x10));
++        unsigned length = (count ? count : 512) * ((a & (1 << 27)) ? blksz : 1);
++        if (fn > 1 || !length || length > sizeof(sd->buf)) {
++            reply = 1 << 8;
++            break;
++        }
++        sd->len = length;
++        sd->pos = 0;
++        sd->addr = addr;
++        sd->incr = !!(a & (1 << 26));
++        sd->fn = fn;
++        sd->wr = a >> 31;
++        if (!sd->wr && fn && (addr >> 13) == 7) {
++            g_autoptr(GByteArray) pkt = g_queue_pop_head(&sd->radio.incoming);
++
++            memset(sd->buf, 0, sd->len);
++            if (pkt) {
++                memcpy(sd->buf, pkt->data, MIN(sd->len, pkt->len));
++            }
++            sd_irq(sd);
++        }
++        break;
++    }
++    default:
++        return 0;
++    }
++    stl_be_p(resp, reply);
++    return 4;
++}
++
++static uint8_t rtw_sd_read(SDState *card)
++{
++    RtwSD *sd = RTW_SD(card);
++    unsigned i = sd->pos;
++
++    if (sd->wr || i >= sd->len) {
++        return 0xff;
++    }
++    sd->pos++;
++    if (sd->fn && (sd->addr >> 13) == 7) {
++        return sd->buf[i];
++    }
++    return sd_byte(sd, sd->fn, sd->addr + (sd->incr ? i : 0), false, 0);
++}
++
++static void rtw_sd_write(SDState *card, uint8_t v)
++{
++    RtwSD *sd = RTW_SD(card);
++
++    if (!sd->wr || sd->pos >= sd->len) {
++        return;
++    }
++    sd->buf[sd->pos++] = v;
++    if (sd->pos < sd->len) {
++        return;
++    }
++    if (sd->fn && sd->addr >= 0x8000 && sd->addr < 0x10000) {
++        rtw_stream_tx(&sd->radio, sd->buf, sd->len);
++    } else if (sd->fn && sd->addr >= 0x10000 && sd->addr + sd->len <= 0x20000 &&
++               (sd->len == 2 || sd->len == 4)) {
++        rtw_write(&sd->radio, sd->addr & 0xffff,
++                  ldn_le_p(sd->buf, sd->len), sd->len);
++    } else {
++        for (unsigned i = 0; i < sd->len; i++) {
++            sd_byte(sd, sd->fn, sd->addr + (sd->incr ? i : 0), true,
++                    sd->buf[i]);
++        }
++    }
++}
++
++static void rtw_sd_reset(DeviceState *dev)
++{
++    RtwSD *sd = RTW_SD(dev);
++    uint8_t *c = sd->cccr;
++    uint16_t id = sd->radio.id;
++    static const uint8_t cis[] = {
++        0x20, 4, 0x4c, 2, 0, 0, 0x22, 4, 0, 0, 2, 0x32, 0xff,
++    };
++
++    rtw_reset(dev);
++    memset(c, 0, sizeof(sd->cccr));
++    memset(sd->local, 0, sizeof(sd->local));
++    sd->len = sd->pos = 0;
++    c[0] = 0x32;
++    c[1] = 2;
++    c[8] = 2;
++    c[10] = 2;
++    c[0x13] = 1;
++    c[0x100] = 7;
++    c[0x10a] = 3;
++    memcpy(c + 0x200, cis, sizeof(cis));
++    stw_le_p(c + 0x204, id);
++    c[0x300] = 0x22;
++    c[0x301] = 42;
++    c[0x302] = 1;
++    stw_le_p(c + 0x30e, 512);
++    stw_le_p(c + 0x31e, 100);
++    c[0x32c] = 0xff;
++    sd_irq(sd);
++}
++
++static bool sd_yes(SDState *card)
++{
++    return true;
++}
++
++static void sd_voltage(SDState *card, uint16_t mv)
++{
++}
++
++static void rtw_sd_realize(DeviceState *dev, Error **errp)
++{
++    RtwSD *sd = RTW_SD(dev);
++    Rtw88 *s = &sd->radio;
++    static const struct {
++        const char *name;
++        uint16_t id;
++    } models[] = {
++        { "8822cs", 0xc822 }, { "8821cs", 0xc821 }, { "8822bs", 0xb822 },
++        { "8723ds", 0xd723 }, { "8723bs", 0xb723 }, { "8723cs", 0xb703 },
++    };
++
++    for (unsigned i = 0; i < ARRAY_SIZE(models); i++) {
++        if (!s->chip || !strcmp(s->chip, models[i].name)) {
++            s->id = models[i].id;
++            s->sd = sd;
++            if (!group_init(&s->peers, "wifi", peer_read, s, errp)) {
++                return;
++            }
++            rtw_net_init(s, dev, s->id == 0xc822 ? 0x16a : 0x11a);
++            rtw_sd_reset(dev);
++            sdbus_set_inserted(SD_BUS(qdev_get_parent_bus(dev)), true);
++            return;
++        }
++    }
++    error_setg(errp, "Unknown RTW88 SDIO chipset %s", s->chip);
++}
++
++static void rtw_sd_exit(DeviceState *dev)
++{
++    SDBus *bus = SD_BUS(qdev_get_parent_bus(dev));
++    sdbus_set_card_irq(bus, false);
++    sdbus_set_inserted(bus, false);
++    rtw_net_exit(&RTW_SD(dev)->radio);
++}
++
++static const Property sd_props[] = {
++    DEFINE_PROP_STRING("chip", RtwSD, radio.chip),
++    DEFINE_PROP_STRING("group", RtwSD, radio.peers.group),
++    DEFINE_NIC_PROPERTIES(RtwSD, radio.conf),
++};
++
++static void rtw_sd_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SDCardClass *sc = SD_BUS_DEVICE_CLASS(klass);
++
++    object_class_property_add_str(klass, "air", get_air, set_air);
++    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
++    dc->bus_type = TYPE_SD_BUS;
++    dc->realize = rtw_sd_realize;
++    dc->unrealize = rtw_sd_exit;
++    dc->vmsd = &vmstate_sd_radio;
++    device_class_set_props(dc, sd_props);
++    device_class_set_legacy_reset(dc, rtw_sd_reset);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    sc->do_command = rtw_sd_cmd;
++    sc->set_voltage = sd_voltage;
++    sc->data_ready = sd_yes;
++    sc->receive_ready = sd_yes;
++    sc->get_inserted = sd_yes;
++    sc->get_readonly = sd_yes;
++    sc->write_byte = rtw_sd_write;
++    sc->read_byte = rtw_sd_read;
++}
++
++static const TypeInfo rtw_types[] = {
++    {
++        .name = TYPE_RTW_SD,
++        .parent = TYPE_SD_BUS_DEVICE,
++        .instance_size = sizeof(RtwSD),
++        .class_init = rtw_sd_class_init,
++        .instance_init = rtw_init,
++    },
++    {
++        .name = TYPE_RTW_USB,
++        .parent = TYPE_USB_DEVICE,
++        .instance_size = sizeof(RtwUSB),
++        .class_init = rtw_usb_class_init,
++        .instance_init = rtw_init,
++    },
++    {
++        .name = TYPE_RTW_PCI,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(RtwPCI),
++        .class_init = rtw_class_init,
++        .instance_init = rtw_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_PCIE_DEVICE }, { }
++        },
++    },
++};
++DEFINE_TYPES(rtw_types)
+diff --git a/hw/sd/core.c b/hw/sd/core.c
+index 3568a81e80..0eb52edff1 100644
+--- a/hw/sd/core.c
++++ b/hw/sd/core.c
+@@ -40,7 +40,7 @@ static SDState *get_card(SDBus *sdbus)
+     if (!kid) {
+         return NULL;
+     }
+-    return SDMMC_COMMON(kid->child);
++    return SD_BUS_DEVICE(kid->child);
+ }
+ 
+ uint8_t sdbus_get_dat_lines(SDBus *sdbus)
+@@ -49,7 +49,7 @@ uint8_t sdbus_get_dat_lines(SDBus *sdbus)
+     uint8_t dat_lines = 0b1111; /* 4 bit bus width */
+ 
+     if (slave) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(slave);
+ 
+         if (sc->get_dat_lines) {
+             dat_lines = sc->get_dat_lines(slave);
+@@ -66,7 +66,7 @@ bool sdbus_get_cmd_line(SDBus *sdbus)
+     bool cmd_line = true;
+ 
+     if (slave) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(slave);
+ 
+         if (sc->get_cmd_line) {
+             cmd_line = sc->get_cmd_line(slave);
+@@ -83,7 +83,7 @@ void sdbus_set_voltage(SDBus *sdbus, uint16_t millivolts)
+ 
+     trace_sdbus_set_voltage(sdbus_name(sdbus), millivolts);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         assert(sc->set_voltage);
+         sc->set_voltage(card, millivolts);
+@@ -97,7 +97,7 @@ size_t sdbus_do_command(SDBus *sdbus, SDRequest *req,
+ 
+     trace_sdbus_command(sdbus_name(sdbus), req->cmd, req->arg);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         return sc->do_command(card, req, resp, respsz);
+     }
+@@ -111,7 +111,7 @@ void sdbus_write_byte(SDBus *sdbus, uint8_t value)
+ 
+     trace_sdbus_write(sdbus_name(sdbus), value);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         sc->write_byte(card, value);
+     }
+@@ -123,7 +123,7 @@ void sdbus_write_data(SDBus *sdbus, const void *buf, size_t length)
+     const uint8_t *data = buf;
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         for (size_t i = 0; i < length; i++) {
+             trace_sdbus_write(sdbus_name(sdbus), data[i]);
+@@ -138,7 +138,7 @@ uint8_t sdbus_read_byte(SDBus *sdbus)
+     uint8_t value = 0;
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         value = sc->read_byte(card);
+     }
+@@ -153,7 +153,7 @@ void sdbus_read_data(SDBus *sdbus, void *buf, size_t length)
+     uint8_t *data = buf;
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         for (size_t i = 0; i < length; i++) {
+             data[i] = sc->read_byte(card);
+@@ -167,7 +167,7 @@ bool sdbus_receive_ready(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         return sc->receive_ready(card);
+     }
+@@ -180,7 +180,7 @@ bool sdbus_data_ready(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         return sc->data_ready(card);
+     }
+@@ -193,7 +193,7 @@ bool sdbus_get_inserted(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         return sc->get_inserted(card);
+     }
+@@ -206,7 +206,7 @@ bool sdbus_get_readonly(SDBus *sdbus)
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_DEVICE_GET_CLASS(card);
+ 
+         return sc->get_readonly(card);
+     }
+@@ -252,7 +252,7 @@ void sdbus_reparent_card(SDBus *from, SDBus *to)
+         return;
+     }
+ 
+-    sc = SDMMC_COMMON_GET_CLASS(card);
++    sc = SD_BUS_DEVICE_GET_CLASS(card);
+     readonly = sc->get_readonly(card);
+ 
+     sdbus_set_inserted(from, false);
+@@ -261,7 +261,25 @@ void sdbus_reparent_card(SDBus *from, SDBus *to)
+     sdbus_set_readonly(to, readonly);
+ }
+ 
++void sdbus_set_card_irq(SDBus *bus, bool level)
++{
++    SDBusClass *klass = SD_BUS_GET_CLASS(bus);
++
++    if (bus->card_irq != level) {
++        bus->card_irq = level;
++        if (klass->irq_changed) {
++            klass->irq_changed(BUS(bus)->parent);
++        }
++    }
++}
++
+ static const TypeInfo sd_bus_types[] = {
++    {
++        .name           = TYPE_SD_BUS_DEVICE,
++        .parent         = TYPE_DEVICE,
++        .abstract       = true,
++        .class_size     = sizeof(SDCardClass),
++    },
+     {
+         .name           = TYPE_SD_BUS,
+         .parent         = TYPE_BUS,
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 025ea51f4b..6db4936873 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -3350,7 +3350,7 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
+ static const TypeInfo sd_types[] = {
+     {
+         .name           = TYPE_SDMMC_COMMON,
+-        .parent         = TYPE_DEVICE,
++        .parent         = TYPE_SD_BUS_DEVICE,
+         .abstract       = true,
+         .instance_size  = sizeof(SDState),
+         .class_size     = sizeof(SDCardClass),
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+index 009f3b795c..3d5c594724 100644
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -220,13 +220,26 @@ static uint8_t sdhci_slotint(SDHCIState *s)
+ /* Return true if IRQ was pending and delivered */
+ static bool sdhci_update_irq(SDHCIState *s)
+ {
+-    bool pending = sdhci_slotint(s);
++    bool pending;
++
++    /* DAT1 is level-sensitive. Re-evaluate it when Linux unmasks SDIO. */
++    if (s->sdbus.card_irq && (s->norintstsen & SDHC_NISEN_CARDINT)) {
++        s->norintsts |= SDHC_NIS_CARDINT;
++    } else {
++        s->norintsts &= ~SDHC_NIS_CARDINT;
++    }
++    pending = sdhci_slotint(s);
+ 
+     qemu_set_irq(s->irq, pending);
+ 
+     return pending;
+ }
+ 
++static void sdhci_card_irq_changed(DeviceState *dev)
++{
++    sdhci_update_irq((SDHCIState *)dev);
++}
++
+ static void sdhci_raise_insertion_irq(void *opaque)
+ {
+     SDHCIState *s = (SDHCIState *)opaque;
+@@ -1610,6 +1623,7 @@ static void sdhci_bus_class_init(ObjectClass *klass, const void *data)
+ {
+     SDBusClass *sbc = SD_BUS_CLASS(klass);
+ 
++    sbc->irq_changed = sdhci_card_irq_changed;
+     sbc->set_inserted = sdhci_set_inserted;
+     sbc->set_readonly = sdhci_set_readonly;
+ }
+diff --git a/hw/usb/dev-rtw88-bt.c b/hw/usb/dev-rtw88-bt.c
+new file mode 100644
+index 0000000000..ba64bebd04
+--- /dev/null
++++ b/hw/usb/dev-rtw88-bt.c
+@@ -0,0 +1,1493 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* USB and UART HCI companions for virtual RTW88 combo cards. */
++#include "qemu/osdep.h"
++#include "hw/usb/usb.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/bswap.h"
++#include "qapi/error.h"
++#include "desc.h"
++#include "chardev/char.h"
++#include "qemu/option.h"
++#include "qemu/cutils.h"
++#include "qemu/guest-random.h"
++#include "hw/net/rtw88-group.h"
++#include "qobject/qjson.h"
++#include "qobject/qlist.h"
++#include "qobject/qdict.h"
++
++#define TYPE_RTW_BT "rtw88-bt"
++OBJECT_DECLARE_SIMPLE_TYPE(RtwBT, RTW_BT)
++
++typedef struct RtwLink {
++    bool up, playing, authenticated;
++    unsigned stream;
++    uint16_t cid[8], psm[8];
++} RtwLink;
++
++struct RtwBT {
++    USBDevice parent_obj;
++    USBDesc desc;
++    RtwLink links[6];
++    uint64_t audio_bytes;
++    char *bond_id;
++    uint8_t bonds[6][17];
++    char *chip;
++    uint64_t address;
++    uint8_t name[248], class[3], scan;
++    uint8_t adv[32], scan_rsp[32];
++    bool changed, advertising, scanning, connected, random;
++    bool active_scan, filter_duplicates;
++    uint8_t seen[64][43];
++    unsigned seen_count, seen_next;
++    unsigned adv_ms;
++    RtwGroup peers;
++    uint8_t adv_type, history[64][43];
++    bool local[64];
++    uint64_t seq, random_addr;
++    int64_t when[64];
++    QEMUTimer *timer, *scan_timer, *uart;
++    uint8_t battery;
++    int32_t temperature;
++    bool notify[2];
++    GQueue events, acl;
++};
++
++static const USBDescStrings strings = {
++    [1] = "Realtek", [2] = "Bluetooth Radio", [3] = "RTW88-BT",
++};
++
++static const USBDescDevice high = {
++    .bcdUSB = 0x200, .bDeviceClass = 0xe0,
++    .bDeviceSubClass = 1, .bDeviceProtocol = 1,
++    .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
++    .confs = (USBDescConfig[]) {{
++        .bNumInterfaces = 1, .bConfigurationValue = 1,
++        .bmAttributes = 0x80, .bMaxPower = 50, .nif = 1,
++        .ifs = (USBDescIface[]) {{
++            .bNumEndpoints = 3, .bInterfaceClass = 0xe0,
++            .bInterfaceSubClass = 1, .bInterfaceProtocol = 1,
++            .eps = (USBDescEndpoint[]) {
++                { .bEndpointAddress = 0x81, .bmAttributes = 3,
++                  .wMaxPacketSize = 64, .bInterval = 4 },
++                { .bEndpointAddress = 0x82, .bmAttributes = 2,
++                  .wMaxPacketSize = 512 },
++                { .bEndpointAddress = 2, .bmAttributes = 2,
++                  .wMaxPacketSize = 512 },
++            }
++        } }
++    } }
++};
++
++static void event(RtwBT *s, uint8_t code, const uint8_t *data, unsigned len)
++{
++    if (s->events.length < 64 && len <= 255) {
++        GByteArray *msg = g_byte_array_sized_new(len + 2);
++        uint8_t hdr[] = { code, len };
++        g_byte_array_append(msg, hdr, sizeof(hdr));
++        g_byte_array_append(msg, data, len);
++        g_queue_push_tail(&s->events, msg);
++        if (s->uart) {
++            timer_mod(s->uart, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
++        } else {
++            usb_wakeup(usb_ep_get(USB_DEVICE(s), USB_TOKEN_IN, 1), 0);
++        }
++    }
++}
++
++static void bt_reset(USBDevice *dev)
++{
++    RtwBT *s = RTW_BT(dev);
++    g_queue_clear_full(&s->events, (GDestroyNotify)g_byte_array_unref);
++    g_queue_clear_full(&s->acl, (GDestroyNotify)g_byte_array_unref);
++    timer_del(s->timer);
++    timer_del(s->scan_timer);
++    s->scan = 0;
++    s->advertising = s->scanning = s->connected = s->random = false;
++    s->active_scan = s->filter_duplicates = s->changed = false;
++    s->seen_count = s->seen_next = 0;
++    s->random_addr = 0;
++    s->adv_ms = 300;
++    memset(s->notify, 0, sizeof(s->notify));
++    memset(s->links, 0, sizeof(s->links));
++    s->adv_type = 0;
++    memset(s->adv, 0, sizeof(s->adv));
++    memset(s->scan_rsp, 0, sizeof(s->scan_rsp));
++}
++
++static const char *const peer_names[] = {
++    NULL, "RTW Sensor", "RTW Serial", "RTW Keyboard", "RTW Mouse",
++    "RTW Headphones",
++};
++
++static const uint8_t peer_classes[][3] = {
++    { 0 }, { 0 }, { 0, 0x1f, 0 }, { 0x40, 5, 0 }, { 0x80, 5, 0 },
++    { 0x18, 4, 0x24 },
++};
++
++static bool save_bonds(RtwBT *s)
++{
++    if (!s->bond_id) {
++        return true;
++    }
++    g_autofree char *path =
++        g_strdup_printf("/var/lib/qemu-server/rtw88/%s", s->bond_id);
++    return g_file_set_contents_full(path, (const char *)s->bonds,
++                                    sizeof(s->bonds),
++                                    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
++}
++
++static bool load_bonds(RtwBT *s, Error **errp)
++{
++    if (!s->bond_id) {
++        return true;
++    }
++    if (!g_regex_match_simple("^[0-9]+-wlan[0-3]$", s->bond_id, 0, 0)) {
++        error_setg(errp, "Invalid Bluetooth bond identifier");
++        return false;
++    }
++    g_autofree char *path =
++        g_strdup_printf("/var/lib/qemu-server/rtw88/%s", s->bond_id);
++    g_autofree char *data = NULL;
++    size_t len;
++    if (g_file_test(path, G_FILE_TEST_EXISTS)) {
++        if (!g_file_get_contents(path, &data, &len, NULL) ||
++            len != sizeof(s->bonds)) {
++            error_setg(errp, "Cannot read simulated Bluetooth bond state");
++            return false;
++        }
++        memcpy(s->bonds, data, len);
++    }
++    return true;
++}
++
++static bool classic_command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
++{
++    uint8_t status[] = { 0, 1, op, op >> 8 };
++    uint8_t data[255] = { 0 };
++    unsigned id = len ? *p : 0;
++    bool valid = id >= 2 && id < ARRAY_SIZE(peer_names);
++    bool addr = valid && len >= 6 && !memcmp(p + 1, "\0\0\x11\x88\2", 5);
++    bool live = valid && len >= 2 && !p[1] && s->links[id].up;
++
++    switch (op) {
++    case 0x0401:
++        event(s, 0x0f, status, sizeof(status));
++        for (int i = 2; i < ARRAY_SIZE(peer_names); i++) {
++            uint8_t result[] = { 1, i, 0, 0, 0x11, 0x88, 2, 1, 0, 0,
++                                 0, 0, 0, 0, 0 };
++            memcpy(result + 10, peer_classes[i], 3);
++            event(s, 2, result, sizeof(result));
++        }
++        event(s, 1, data, 1);
++        return true;
++    case 0x0419: /* Remote name */
++    case 0x0405: /* Create connection */
++        if (!addr) {
++            status[0] = 4;
++        }
++        event(s, 0x0f, status, sizeof(status));
++        if (addr && op == 0x0419) {
++            memcpy(data + 1, p, 6);
++            pstrcpy((char *)data + 7, 248, peer_names[id]);
++            event(s, 7, data, 255);
++        } else if (addr) {
++            data[1] = id;
++            memcpy(data + 3, p, 6);
++            data[9] = 1;
++            s->links[id].up = true;
++            event(s, 3, data, 11);
++        }
++        return true;
++    case 0x0411: { /* Authentication requested */
++        uint8_t bd[] = { id, 0, 0, 0x11, 0x88, 2 };
++        status[0] = live ? 0 : 2;
++        event(s, 0x0f, status, sizeof(status));
++        if (live) {
++            event(s, 0x17, bd, sizeof(bd));
++        }
++        return true;
++    }
++    case 0x040b: /* Link key reply */
++    case 0x040c:
++    case 0x040d: /* PIN reply */
++    case 0x040e: {
++        uint8_t cc[] = { 1, op, op >> 8, 0, id, 0, 0, 0x11, 0x88, 2 };
++        uint8_t done[] = { 5, id, 0 };
++        if (!addr || !s->links[id].up) {
++            cc[3] = 2;
++            event(s, 0x0e, cc, sizeof(cc));
++            return true;
++        }
++        event(s, 0x0e, cc, sizeof(cc));
++        if (op == 0x040c) {
++            event(s, 0x16, p, 6);
++            return true;
++        }
++        if (op == 0x040d && len == 23 && p[6] == 4 &&
++            !memcmp(p + 7, "0000", 4)) {
++            memcpy(data, p, 6);
++            qemu_guest_getrandom_nofail(data + 6, 16);
++            s->bonds[id][0] = 1;
++            memcpy(s->bonds[id] + 1, data + 6, 16);
++            if (save_bonds(s)) {
++                event(s, 0x18, data, 23);
++                done[0] = 0;
++            } else {
++                memset(s->bonds[id], 0, 17);
++            }
++        } else if (op == 0x040b && len == 22 && s->bonds[id][0] &&
++                   !memcmp(s->bonds[id] + 1, p + 6, 16)) {
++            done[0] = 0;
++        }
++        s->links[id].authenticated = !done[0];
++        event(s, 6, done, sizeof(done));
++        return true;
++    }
++    case 0x0406:
++        if (id == 1) {
++            return false;
++        }
++        /* fall through */
++    case 0x041b:
++    case 0x041d:
++    case 0x041f:
++    case 0x0413:
++        status[0] = live ? 0 : 2;
++        if (live && op == 0x0413 && !s->links[id].authenticated) {
++            status[0] = 5;
++        }
++        event(s, 0x0f, status, sizeof(status));
++        if (status[0]) {
++            return true;
++        }
++        data[1] = id;
++        if (op == 0x0406) {
++            memset(&s->links[id], 0, sizeof(s->links[id]));
++            data[3] = 0x16;
++            event(s, 5, data, 4);
++        } else if (op == 0x041b) {
++            data[3] = 0x27;
++            event(s, 11, data, 11);
++        } else if (op == 0x041d) {
++            data[3] = 8;
++            data[4] = 93;
++            event(s, 12, data, 8);
++        } else if (op == 0x041f) {
++            event(s, 0x1c, data, 5);
++        } else {
++            data[3] = len > 2 && p[2];
++            event(s, 8, data, 4);
++        }
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
++{
++    uint8_t cc[255] = { 1, op, op >> 8, 0 };
++    uint8_t *r = cc + 4;
++    unsigned n = 0;
++
++    if (classic_command(s, op, p, len)) {
++        return;
++    }
++    switch (op) {
++    case 0xfc61: /* Realtek read register */
++        n = 2;
++        break;
++    case 0x0c12:
++        n = 2;
++        break;
++    case 0x0c03:
++        bt_reset(USB_DEVICE(s));
++        break;
++    case 0x1001: /* HCI and LMP versions */
++        r[0] = r[3] = 8;
++        stw_le_p(r + 1, 1);
++        stw_le_p(r + 4, 93);
++        stw_le_p(r + 6, 0x0001);
++        n = 8;
++        break;
++    case 0x1002: /* supported commands */
++        r[5] = 0xc0;
++        r[6] = 0x80;
++        r[7] = 3;
++        r[14] = 0xb8;
++        r[15] = 2;
++        r[25] = 0xf7;
++        r[26] = 0x0f;
++        n = 64;
++        break;
++    case 0x1003:
++        r[0] = 0x23;
++        r[4] = 0x40;
++        r[6] = 2;
++        n = 8;
++        break;
++    case 0x1005:
++        stw_le_p(r, 1021);
++        stw_le_p(r + 3, 8);
++        n = 7;
++        break;
++    case 0x1009:
++        stq_le_p(r, s->address);
++        n = 6;
++        break;
++    case 0x0c14:
++        memcpy(r, s->name, sizeof(s->name));
++        n = sizeof(s->name);
++        break;
++    case 0x0c13:
++        if (len == sizeof(s->name)) {
++            memcpy(s->name, p, len);
++        } else {
++            cc[3] = 0x12;
++        }
++        break;
++    case 0x0c23:
++        memcpy(r, s->class, 3);
++        n = 3;
++        break;
++    case 0x0c24:
++        if (len == 3) {
++            memcpy(s->class, p, len);
++        } else {
++            cc[3] = 0x12;
++        }
++        break;
++    case 0x0c19:
++        r[0] = s->scan;
++        n = 1;
++        break;
++    case 0x0c1a:
++        if (len != 1 || p[0] > 3) {
++            cc[3] = 0x12;
++        } else {
++            s->scan = p[0];
++        }
++        break;
++    case 0x200d: {
++        uint8_t status[] = { 0, 1, 13, 32 };
++        uint8_t done[] = { 1, 0, 1, 0, 0, 0, 1, 0, 0, 0x11, 0x88, 2,
++                           24, 0, 0, 0, 0xf4, 1, 0 };
++        if (len != 25 || s->connected) {
++            status[0] = 0x12;
++        } else if (memcmp(done + 5, p + 5, 7)) {
++            done[1] = 0x3e;
++        } else {
++            s->connected = true;
++            memset(s->notify, 0, sizeof(s->notify));
++        }
++        event(s, 0x0f, status, sizeof(status));
++        if (!status[0]) {
++            event(s, 0x3e, done, sizeof(done));
++        }
++        return;
++    }
++    case 0x2016:
++    case 0x0406: {
++        uint8_t status[] = { 0, 1, op, op >> 8 };
++        uint8_t features[12] = { 4, 0, 1, 0 };
++        uint8_t disc[] = { 0, 1, 0, 0x16 };
++        if (!s->connected || len < 2 || lduw_le_p(p) != 1) {
++            status[0] = 2;
++        }
++        event(s, 0x0f, status, sizeof(status));
++        if (!status[0]) {
++            if (op == 0x0406) {
++                s->connected = false;
++                event(s, 5, disc, sizeof(disc));
++            } else {
++                event(s, 0x3e, features, sizeof(features));
++            }
++        }
++        return;
++    }
++    case 0x2002: /* LE buffer size */
++        stw_le_p(r, 251);
++        r[2] = 8;
++        n = 3;
++        break;
++    case 0x2003:
++        n = 8;
++        break;
++    case 0x0c38:
++        r[0] = 1;
++        n = 1;
++        break;
++    case 0x0c39:
++        r[0] = 1;
++        r[1] = 0x33;
++        r[2] = 0x8b;
++        r[3] = 0x9e;
++        n = 4;
++        break;
++    case 0x0c1b:
++        stw_le_p(r, 0x800);
++        stw_le_p(r + 2, 0x12);
++        n = 4;
++        break;
++    case 0x0c25:
++    case 0x0c42:
++    case 0x0c44:
++    case 0x0c55:
++    case 0x2007:
++    case 0x200f:
++        n = 1;
++        break;
++    case 0x201c:
++        memset(r, 0xff, 5);
++        n = 8;
++        break;
++    case 0x2005:
++        if (s->advertising || s->scanning) {
++            cc[3] = 0x0c;
++        } else if (len != 6) {
++            cc[3] = 0x12;
++        } else {
++            s->random_addr = ldl_le_p(p) | (uint64_t)lduw_le_p(p + 4) << 32;
++        }
++        break;
++    case 0x2006:
++        if (s->advertising) {
++            cc[3] = 0x0c;
++        } else if (len != 15 || p[4] > 4 || p[5] > 3 || p[6] > 1 ||
++                   !p[13] || p[13] > 7 || p[14] > 3 ||
++                   (p[4] != 1 && (lduw_le_p(p) < 0x20 ||
++                    lduw_le_p(p + 2) > 0x4000 ||
++                    lduw_le_p(p) > lduw_le_p(p + 2)))) {
++            cc[3] = 0x12;
++        } else {
++            s->adv_ms = p[4] == 1 ? 4 : DIV_ROUND_UP(lduw_le_p(p) * 5, 8);
++            s->adv_type = p[4] == 4 ? 1 : p[4];
++            s->random = p[5] & 1;
++        }
++        break;
++    case 0x2008:
++    case 0x2009:
++        if (len != 32 || *p > 31) {
++            cc[3] = 0x12;
++        } else {
++            memcpy(op == 0x2008 ? s->adv : s->scan_rsp, p, len);
++        }
++        break;
++    case 0x200a:
++        if (len != 1 || *p > 1 || (*p && s->random && !s->random_addr)) {
++            cc[3] = 0x12;
++        } else {
++            s->advertising = *p;
++        }
++        break;
++    case 0x200b:
++        if (s->scanning) {
++            cc[3] = 0x0c;
++        } else if (len != 7 || p[0] > 1 || p[5] > 3 || p[6] > 3 ||
++                   lduw_le_p(p + 1) > 0x4000 || lduw_le_p(p + 3) < 4 ||
++                   lduw_le_p(p + 3) > lduw_le_p(p + 1)) {
++            cc[3] = 0x12;
++        } else {
++            s->active_scan = *p;
++        }
++        break;
++    case 0x200c:
++        if (len != 2 || p[0] > 1 || p[1] > 1) {
++            cc[3] = 0x12;
++        } else {
++            s->scanning = p[0];
++            s->filter_duplicates = p[1];
++            s->seen_count = s->seen_next = 0;
++        }
++        break;
++    case 0x0402:
++    case 0x0c01:
++    case 0x0c05:
++    case 0x0c16:
++    case 0x0c18:
++    case 0x0c1c:
++    case 0x0c6d:
++    case 0x0c45:
++    case 0x2001:
++    case 0x2010:
++        break;
++    default:
++        cc[3] = 1; /* unknown command */
++        break;
++    }
++    event(s, 0x0e, cc, n + 4);
++    if (cc[3]) {
++        return;
++    }
++    if (op >= 0x2005 && op <= 0x200a) {
++        s->changed = true;
++    }
++    if (op == 0x200a || op == 0x200c) {
++        bool adv = op == 0x200a;
++        QEMUTimer *timer = adv ? s->timer : s->scan_timer;
++
++        if (adv ? s->advertising : s->scanning) {
++            timer_mod(timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
++                      (adv ? MIN(s->adv_ms, 150u) : 150));
++        } else {
++            timer_del(timer);
++        }
++    }
++}
++
++static void remember(RtwBT *s, const uint8_t *report, bool local)
++{
++    size_t len = report[10];
++    unsigned slot = s->seq % 64;
++    if (s->seq && s->local[(s->seq - 1) % 64] == local &&
++        !memcmp(s->history[(s->seq - 1) % 64], report, len + 12)) {
++        return;
++    }
++    s->local[slot] = local;
++    memcpy(s->history[slot], report, len + 12);
++    s->when[slot] = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++    s->seq++;
++}
++
++static char *history(Object *obj, Error **errp)
++{
++    RtwBT *s = RTW_BT(obj);
++    QList *list = qlist_new();
++    for (uint64_t n = s->seq; n && n + 64 > s->seq; n--) {
++        unsigned i = (n - 1) % 64;
++        uint8_t *p = s->history[i];
++        QDict *row = qdict_new();
++        char raw[63] = { 0 };
++        char addr[18];
++
++        snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X",
++                 p[9], p[8], p[7], p[6], p[5], p[4]);
++        qdict_put_str(row, "address", addr);
++        qdict_put_int(row, "seq", n);
++        qdict_put_int(row, "ms", s->when[i]);
++        qdict_put_int(row, "type", p[2]);
++        qdict_put_bool(row, "local", s->local[i]);
++        for (unsigned j = 0; j < p[10]; j++) {
++            snprintf(raw + j * 2, 3, "%02x", p[11 + j]);
++        }
++        qdict_put_str(row, "raw", raw);
++        for (unsigned j = 11; j <= 10 + p[10] && p[j] &&
++             j + p[j] <= 10 + p[10]; j += p[j] + 1) {
++            if (p[j + 1] == 8 || p[j + 1] == 9) {
++                g_autofree char *name =
++                    g_utf8_make_valid((char *)p + j + 2, p[j] - 1);
++                qdict_put_str(row, "name", name);
++            } else if (p[j] >= 3 && p[j + 1] == 0xff) {
++                qdict_put_int(row, "company", lduw_le_p(p + j + 2));
++            } else if (p[j] >= 3 && (p[j + 1] == 2 || p[j + 1] == 3)) {
++                qdict_put_int(row, "uuid", lduw_le_p(p + j + 2));
++            }
++        }
++        qlist_append(list, row);
++    }
++    GString *result = qobject_to_json(QOBJECT(list));
++    qobject_unref(list);
++    return g_string_free(result, false);
++}
++
++static void scan_report(RtwBT *s, const uint8_t *report, unsigned n)
++{
++    if (s->filter_duplicates) {
++        for (unsigned i = 0; i < s->seen_count; i++) {
++            if (!memcmp(s->seen[i], report, n - 1)) {
++                return;
++            }
++        }
++        memcpy(s->seen[s->seen_next], report, n - 1);
++        s->seen_next = (s->seen_next + 1) % ARRAY_SIZE(s->seen);
++        s->seen_count = MIN(s->seen_count + 1, ARRAY_SIZE(s->seen));
++    }
++    event(s, 0x3e, report, n);
++}
++
++static void receive_adv(void *opaque)
++{
++    RtwBT *s = opaque;
++    uint8_t report[43];
++    ssize_t n = group_read(&s->peers, report, sizeof(report));
++    if (s->scanning && n >= 12 && report[0] == 2 && report[1] == 1 &&
++        n == 12 + report[10] && (report[2] != 4 || s->active_scan)) {
++        remember(s, report, false);
++        scan_report(s, report, n);
++    }
++}
++
++static void scan_sensor(void *opaque)
++{
++    RtwBT *s = opaque;
++    if (s->scanning && !s->connected) {
++        uint8_t sensor[] = { 2, 1, 0, 0, 1, 0, 0, 0x11, 0x88, 2, 21,
++            2, 1, 6, 5, 3, 0x0f, 0x18, 0x1a, 0x18,
++            11, 9, 'R', 'T', 'W', ' ', 'S', 'e', 'n', 's', 'o', 'r', 0xd8
++        };
++        scan_report(s, sensor, sizeof(sensor));
++    }
++    if (s->scanning) {
++        timer_mod(s->scan_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 300);
++    }
++}
++
++static void advertise(void *opaque)
++{
++    RtwBT *s = opaque;
++
++    if (s->advertising) {
++        for (int i = 0; i < 2; i++) {
++            uint8_t *data = i ? s->scan_rsp : s->adv;
++            uint8_t report[43] = { 2, 1, i ? 4 : s->adv_type, s->random };
++            if (i && (!data[0] || (s->adv_type != 0 && s->adv_type != 2))) {
++                continue;
++            }
++            stq_le_p(report + 4, s->random ? s->random_addr : s->address);
++            memcpy(report + 10, data, data[0] + 1);
++            report[11 + data[0]] = 0xd8;
++            if (s->changed) {
++                remember(s, report, true);
++            }
++            group_send(&s->peers, report, 12 + data[0]);
++        }
++        s->changed = false;
++        timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->adv_ms);
++    }
++}
++
++static void control(USBDevice *dev, USBPacket *pkt, int req, int value,
++                    int index, int length, uint8_t *data)
++{
++    if (usb_desc_handle_control(dev, pkt, req, value, index, length,
++                                data) >= 0) {
++        return;
++    }
++    if (req != 0x2000 || length < 3 || data[2] != length - 3) {
++        pkt->status = USB_RET_STALL;
++        return;
++    }
++    command(RTW_BT(dev), lduw_le_p(data), data + 3, length - 3);
++    pkt->actual_length = length;
++}
++
++static void l2_reply(RtwBT *s, int id, int cid, const uint8_t *data,
++                     unsigned n)
++{
++    if (s->acl.length >= 32) {
++        return;
++    }
++    uint8_t hdr[] = { id, 0x20, n + 4, (n + 4) >> 8, n, n >> 8,
++                      cid, cid >> 8 };
++    GByteArray *msg = g_byte_array_sized_new(n + 8);
++    g_byte_array_append(msg, hdr, 8);
++    g_byte_array_append(msg, data, n);
++    g_queue_push_tail(&s->acl, msg);
++    if (s->uart) {
++        timer_mod(s->uart, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
++    } else {
++        usb_wakeup(usb_ep_get(USB_DEVICE(s), USB_TOKEN_IN, 2), 0);
++    }
++}
++
++static uint8_t rfcomm_fcs(const uint8_t *p, int n)
++{
++    uint8_t fcs = 255;
++    for (int i = 0; i < n; i++) {
++        fcs ^= p[i];
++        for (int j = 0; j < 8; j++) {
++            fcs = (fcs >> 1) ^ ((fcs & 1) ? 0xe0 : 0);
++        }
++    }
++    return ~fcs;
++}
++
++static void serial_peer(RtwBT *s, int id, int cid, uint8_t *p, unsigned n)
++{
++    if (n < 4) {
++        return;
++    }
++    if (p[1] == 0x3f || p[1] == 0x53) {
++        uint8_t ua[] = { p[0], 0x73, 1, 0 };
++        ua[3] = rfcomm_fcs(ua, 3);
++        l2_reply(s, id, cid, ua, 4);
++    } else if ((p[1] & 0xef) == 0xef) {
++        if ((p[0] >> 2) == 0) {
++            if (n < 6 || !(p[3] & 2)) {
++                return;
++            }
++            p[3] &= ~2;
++            if (p[3] == 0x81 && n >= 14) {
++                p[6] = 0; /* Use basic flow control. */
++                p[12] = 0;
++            }
++        }
++        p[0] ^= 2;
++        p[n - 1] = rfcomm_fcs(p, 2);
++        l2_reply(s, id, cid, p, n);
++        if ((n == 8 || n == 9) && p[3] == 0xe1 && !(p[0] >> 2)) {
++            p[3] |= 2;
++            l2_reply(s, id, cid, p, n);
++        }
++    }
++}
++
++/* SDP ServiceSearchAttribute for each virtual peripheral. */
++static void service_record(RtwBT *s, unsigned id, int cid, const uint8_t *p,
++                           unsigned n)
++{
++    /* RTW Serial */
++    static const uint8_t record2[] = {
++        0x35, 0x45, 0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x02,
++        0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x01, 0x09, 0x00,
++        0x04, 0x35, 0x0c, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35, 0x05,
++        0x19, 0x00, 0x03, 0x08, 0x01, 0x09, 0x00, 0x05, 0x35, 0x03,
++        0x19, 0x10, 0x02, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06,
++        0x19, 0x11, 0x01, 0x09, 0x01, 0x03, 0x09, 0x01, 0x00, 0x25,
++        0x0a, 0x52, 0x54, 0x57, 0x20, 0x53, 0x65, 0x72, 0x69, 0x61,
++        0x6c,
++    };
++    /* RTW Keyboard */
++    static const uint8_t record3[] = {
++        0x35, 0xbc, 0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x03,
++        0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x00,
++        0x04, 0x35, 0x0d, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00,
++        0x11, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x00, 0x05, 0x35,
++        0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35,
++        0x06, 0x19, 0x11, 0x24, 0x09, 0x01, 0x03, 0x09, 0x00, 0x0d,
++        0x35, 0x0f, 0x35, 0x0d, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09,
++        0x00, 0x13, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x01, 0x00,
++        0x25, 0x0c, 0x52, 0x54, 0x57, 0x20, 0x4b, 0x65, 0x79, 0x62,
++        0x6f, 0x61, 0x72, 0x64, 0x09, 0x02, 0x00, 0x09, 0x01, 0x00,
++        0x09, 0x02, 0x01, 0x09, 0x01, 0x11, 0x09, 0x02, 0x02, 0x08,
++        0x40, 0x09, 0x02, 0x03, 0x08, 0x00, 0x09, 0x02, 0x04, 0x28,
++        0x01, 0x09, 0x02, 0x05, 0x28, 0x00, 0x09, 0x02, 0x06, 0x35,
++        0x31, 0x35, 0x2f, 0x08, 0x22, 0x25, 0x2b, 0x05, 0x01, 0x09,
++        0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15,
++        0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95,
++        0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15,
++        0x00, 0x25, 0x65, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
++        0x09, 0x02, 0x0d, 0x28, 0x01, 0x09, 0x02, 0x0e, 0x28, 0x01,
++    };
++    /* RTW Mouse */
++    static const uint8_t record4[] = {
++        0x35, 0xc0, 0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x04,
++        0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x00,
++        0x04, 0x35, 0x0d, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00,
++        0x11, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x00, 0x05, 0x35,
++        0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35,
++        0x06, 0x19, 0x11, 0x24, 0x09, 0x01, 0x03, 0x09, 0x00, 0x0d,
++        0x35, 0x0f, 0x35, 0x0d, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09,
++        0x00, 0x13, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x01, 0x00,
++        0x25, 0x09, 0x52, 0x54, 0x57, 0x20, 0x4d, 0x6f, 0x75, 0x73,
++        0x65, 0x09, 0x02, 0x00, 0x09, 0x01, 0x00, 0x09, 0x02, 0x01,
++        0x09, 0x01, 0x11, 0x09, 0x02, 0x02, 0x08, 0x80, 0x09, 0x02,
++        0x03, 0x08, 0x00, 0x09, 0x02, 0x04, 0x28, 0x01, 0x09, 0x02,
++        0x05, 0x28, 0x00, 0x09, 0x02, 0x06, 0x35, 0x38, 0x35, 0x36,
++        0x08, 0x22, 0x25, 0x32, 0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
++        0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
++        0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
++        0x95, 0x01, 0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30,
++        0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02,
++        0x81, 0x06, 0xc0, 0xc0, 0x09, 0x02, 0x0d, 0x28, 0x01, 0x09,
++        0x02, 0x0e, 0x28, 0x01,
++    };
++    /* RTW Headphones */
++    static const uint8_t record5[] = {
++        0x35, 0x53, 0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x05,
++        0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x0b, 0x09, 0x00,
++        0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00,
++        0x19, 0x35, 0x06, 0x19, 0x00, 0x19, 0x09, 0x01, 0x03, 0x09,
++        0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x09,
++        0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0d, 0x09, 0x01, 0x03,
++        0x09, 0x01, 0x00, 0x25, 0x0e, 0x52, 0x54, 0x57, 0x20, 0x48,
++        0x65, 0x61, 0x64, 0x70, 0x68, 0x6f, 0x6e, 0x65, 0x73, 0x09,
++        0x03, 0x11, 0x09, 0x00, 0x01,
++    };
++    static const uint8_t *const records[] = {
++        NULL, NULL, record2, record3, record4, record5,
++    };
++    const uint8_t *record = records[id];
++    unsigned len = record[1] + 2;
++    uint8_t reply[272] = { 7, p[1], p[2], 0, 0, 0, 0, 0x35, 0 };
++
++    if (p[0] != 6 || n < 10 || p[5] != 0x35 || p[6] + 9 > n) {
++        reply[0] = 1;
++        reply[4] = 2;
++        reply[6] = 3;
++        l2_reply(s, id, cid, reply, 7);
++        return;
++    }
++    if (p[6] == 3 && p[7] == 0x19) {
++        uint16_t service = lduw_be_p(p + 8);
++        if (service != 0x1002 && service != lduw_be_p(record + 16)) {
++            len = 0;
++        }
++    }
++    stw_be_p(reply + 3, len + 5);
++    stw_be_p(reply + 5, len + 2);
++    reply[8] = len;
++    memcpy(reply + 9, record, len);
++    l2_reply(s, id, cid, reply, len + 10);
++}
++
++static void headset(RtwBT *s, unsigned slot, const uint8_t *p, unsigned n)
++{
++    RtwLink *link = &s->links[5];
++    if (link->stream && slot != link->stream - 1) {
++        if (link->playing && n > 13 && (p[0] >> 6) == 2) {
++            s->audio_bytes += n - 13;
++        }
++        return;
++    }
++    if (n < 2 || (p[0] & 15)) {
++        return;
++    }
++    unsigned size = 2;
++    uint8_t r[24] = { p[0] | 2, p[1] };
++    switch (p[1]) {
++    case 1: /* Discover one audio sink at SEID 1. */
++        r[2] = 4;
++        r[3] = 8;
++        size = 4;
++        break;
++    case 2:
++    case 12: { /* Media transport and mandatory SBC codec */
++        const uint8_t caps[] = { 1, 0, 7, 6, 0, 0, 0xff, 0xff, 2, 53 };
++        memcpy(r + 2, caps, sizeof(caps));
++        size += sizeof(caps);
++        break;
++    }
++    case 3:
++    case 5:
++    case 6:
++        link->stream = slot + 1;
++        break;
++    case 7:
++        link->playing = true;
++        break;
++    case 8:
++    case 9:
++    case 10:
++        link->playing = false;
++        break;
++    default:
++        r[0] |= 1;
++        r[2] = 0x19;
++        size++;
++    }
++    l2_reply(s, 5, link->cid[slot], r, size);
++}
++
++static void classic_data(RtwBT *s, unsigned id, uint16_t cid,
++                         uint8_t *p, unsigned n)
++{
++    RtwLink *link = &s->links[id];
++    if (cid == 1 && n >= 4 && lduw_le_p(p + 2) == n - 4) {
++        uint8_t r[16] = { p[0] + 1, p[1] };
++        unsigned len = 0;
++        unsigned a = n >= 6 ? lduw_le_p(p + 4) : 0;
++        unsigned slot = a - 64;
++        if (p[0] == 10 && n == 6) {
++            stw_le_p(r + 4, a);
++            r[6] = a == 2 ? 0 : 1;
++            len = a == 2 ? 8 : 4;
++        } else if (p[0] == 2 && n == 8) {
++            slot = 0;
++            while (slot < 8 && link->cid[slot]) {
++                slot++;
++            }
++            memcpy(r + 6, p + 6, 2);
++            if (slot == 8 || !(a == 1 || (a == 3 && id == 2) ||
++                ((a == 17 || a == 19) && (id == 3 || id == 4)) ||
++                (a == 25 && id == 5))) {
++                r[8] = 2;
++            } else {
++                link->cid[slot] = lduw_le_p(p + 6);
++                link->psm[slot] = a;
++                r[4] = 64 + slot;
++            }
++            len = 8;
++        } else if (p[0] == 4 && n >= 8 && slot < 8) {
++            stw_le_p(r + 4, link->cid[slot]);
++            len = 6;
++        } else if (p[0] == 6 && n == 8 && slot < 8) {
++            memcpy(r + 4, p + 4, 4);
++            link->cid[slot] = link->psm[slot] = 0;
++            len = 4;
++        } else if (p[0] == 8) {
++            p[0]++;
++            l2_reply(s, id, cid, p, n);
++            return;
++        } else {
++            return;
++        }
++        r[2] = len;
++        l2_reply(s, id, cid, r, len + 4);
++        if (p[0] == 2 && !r[8]) {
++            uint8_t config[] = { 4, 100 + slot, 4, 0, p[6], p[7], 0, 0 };
++            l2_reply(s, id, 1, config, sizeof(config));
++        }
++    } else if (cid >= 64 && cid < 72 && link->cid[cid - 64]) {
++        unsigned peer = link->cid[cid - 64];
++        unsigned psm = link->psm[cid - 64];
++        if (psm == 3) {
++            serial_peer(s, id, peer, p, n);
++        } else if (psm == 1 && n >= 5) {
++            service_record(s, id, peer, p, n);
++        } else if (psm == 25) {
++            headset(s, cid - 64, p, n);
++        } else if (psm == 17 && n) {
++            uint8_t ok = 0;
++            l2_reply(s, id, peer, &ok, 1);
++        }
++    }
++}
++
++static void acl_reply(RtwBT *s, const uint8_t *data, unsigned n)
++{
++    l2_reply(s, 1, 4, data, n);
++}
++
++static void sensor_request(RtwBT *s, uint8_t *p, unsigned n)
++{
++    /* GAP, Battery Service and Environmental Sensing. */
++    const struct {
++        uint16_t type;
++        uint8_t len, data[12];
++    } attr[] = {
++        { 0 },
++        { 0x2800, 2, { 0, 0x18 } },
++        { 0x2803, 5, { 2, 3, 0, 0, 0x2a } },
++        { 0x2a00, 10, "RTW Sensor" },
++        { 0x2800, 2, { 15, 0x18 } },
++        { 0x2803, 5, { 0x12, 6, 0, 0x19, 0x2a } },
++        { 0x2a19, 1, { s->battery } },
++        { 0x2902, 2, { s->notify[0], 0 } },
++        { 0x2800, 2, { 26, 0x18 } },
++        { 0x2803, 5, { 0x12, 10, 0, 0x6e, 0x2a } },
++        { 0x2a6e, 2, { s->temperature, s->temperature >> 8 } },
++        { 0x2902, 2, { s->notify[1], 0 } },
++    };
++    uint8_t reply[23] = { 1, *p, 0, 0, 6 };
++    unsigned size = 5;
++    uint16_t start = n >= 3 ? lduw_le_p(p + 1) : 0;
++    uint16_t end = n >= 5 ? lduw_le_p(p + 3) : 0;
++
++    stw_le_p(reply + 2, start);
++    if (*p == 2 && n == 3) {
++        reply[0] = 3;
++        stw_le_p(reply + 1, 23);
++        size = 3;
++    } else if (*p == 0x0a && n == 3) {
++        reply[4] = 1;
++        if (start && start < ARRAY_SIZE(attr)) {
++            reply[0] = 11;
++            memcpy(reply + 1, attr[start].data, attr[start].len);
++            size = attr[start].len + 1;
++        }
++    } else if ((*p == 0x12 || *p == 0x52) && n >= 3) {
++        if (!start || start >= ARRAY_SIZE(attr)) {
++            reply[4] = 1;
++        } else if (start != 7 && start != 11) {
++            reply[4] = 3;
++        } else if (n != 5) {
++            reply[4] = 0x0d;
++        } else if (end > 1) {
++            reply[4] = 0x13;
++        } else {
++            s->notify[start == 11] = end;
++            reply[0] = 0x13;
++            size = 1;
++        }
++        if (*p == 0x52) {
++            return;
++        }
++    } else if ((*p == 4 && n == 5) ||
++               ((*p == 8 || *p == 0x10) && (n == 7 || n == 21))) {
++        uint16_t type = n == 7 ? lduw_le_p(p + 5) : 0;
++        static const uint8_t base_uuid[] = {
++            0xfb, 0x34, 0x9b, 0x5f, 0x80, 0, 0, 0x80, 0, 0x10, 0, 0
++        };
++
++        if (n == 21 && !memcmp(p + 5, base_uuid, sizeof(base_uuid)) &&
++            !lduw_le_p(p + 19)) {
++            type = lduw_le_p(p + 17);
++        }
++        if (!start || start > end) {
++            reply[4] = 1;
++            acl_reply(s, reply, size);
++            return;
++        }
++        if (*p == 0x10 && type != 0x2800 && type != 0x2801) {
++            reply[4] = 0x10;
++            acl_reply(s, reply, size);
++            return;
++        }
++        reply[4] = 10;
++        for (int i = start; i <= end && i < ARRAY_SIZE(attr); i++) {
++            if (*p != 4 && attr[i].type != type) {
++                continue;
++            }
++            unsigned width = *p == 4 ? 4 : *p == 8 ? 2 + attr[i].len : 6;
++            if (reply[0] == 1) {
++                reply[0] = *p + 1;
++                reply[1] = *p == 4 ? 1 : width;
++                size = 2;
++            }
++            if (size + width > sizeof(reply) ||
++                (*p != 4 && width != reply[1])) {
++                break;
++            }
++            stw_le_p(reply + size, i);
++            if (*p == 4) {
++                stw_le_p(reply + size + 2, attr[i].type);
++            } else if (*p == 8) {
++                memcpy(reply + size + 2, attr[i].data, attr[i].len);
++            } else {
++                stw_le_p(reply + size + 2, i == 1 ? 3 : i == 4 ? 7 : 11);
++                memcpy(reply + size + 4, attr[i].data, 2);
++            }
++            size += width;
++        }
++    } else if (*p & 0x40) {
++        return;
++    } else if (*p == 2 || *p == 4 || *p == 8 || *p == 0x0a ||
++               *p == 0x10 || *p == 0x12) {
++        reply[4] = 4;
++    }
++    acl_reply(s, reply, size);
++}
++
++static void acl_request(RtwBT *s, uint8_t *buf, unsigned len)
++{
++    uint8_t done[] = { 1, 1, 0, 1, 0 };
++    unsigned id = len >= 4 ? lduw_le_p(buf) & 0xfff : 0;
++    if (!id || id >= ARRAY_SIZE(s->links)) {
++        return;
++    }
++    done[1] = id;
++    if (len >= 8 && s->links[id].up && lduw_le_p(buf + 2) == len - 4 &&
++        lduw_le_p(buf + 4) == len - 8) {
++        classic_data(s, id, lduw_le_p(buf + 6), buf + 8, len - 8);
++    } else if (len >= 9 && s->connected && (lduw_le_p(buf) & 0xfff) == 1 &&
++        lduw_le_p(buf + 2) == len - 4 && lduw_le_p(buf + 4) == len - 8 &&
++        lduw_le_p(buf + 6) == 4) {
++        sensor_request(s, buf + 8, len - 8);
++    }
++    event(s, 0x13, done, sizeof(done));
++}
++
++static void transfer(USBDevice *dev, USBPacket *pkt)
++{
++    RtwBT *s = RTW_BT(dev);
++    GQueue *queue = pkt->ep->nr == 1 ? &s->events : &s->acl;
++    GByteArray *msg = g_queue_peek_head(queue);
++    if (pkt->pid == USB_TOKEN_OUT && pkt->ep->nr == 2) {
++        uint8_t buf[1025];
++        unsigned len = pkt->iov.size;
++        if (len > sizeof(buf)) {
++            pkt->status = USB_RET_STALL;
++            return;
++        }
++        usb_packet_copy(pkt, buf, len);
++        acl_request(s, buf, len);
++        return;
++    }
++    if (pkt->pid != USB_TOKEN_IN || !msg) {
++        pkt->status = USB_RET_NAK;
++        return;
++    }
++    unsigned n = MIN(msg->len, pkt->iov.size);
++    usb_packet_copy(pkt, msg->data, n);
++    g_byte_array_remove_range(msg, 0, n);
++    if (!msg->len) {
++        g_byte_array_unref(g_queue_pop_head(queue));
++    }
++}
++
++static char *get_sensor(Object *obj, Error **errp)
++{
++    RtwBT *s = RTW_BT(obj);
++    return g_strdup_printf("{\"battery\":%u,\"temperature\":%d}",
++                           s->battery, s->temperature);
++}
++
++static void set_sensor(Object *obj, const char *value, Error **errp)
++{
++    RtwBT *s = RTW_BT(obj);
++    QObject *json = qobject_from_json(value, errp);
++    if (!json) {
++        return;
++    }
++    QDict *d = qobject_to(QDict, json);
++    int64_t b = d ? qdict_get_try_int(d, "battery", -1) : -1;
++    int64_t t = d ? qdict_get_try_int(d, "temperature", -5000) : -5000;
++    qobject_unref(json);
++    if (b < 0 || b > 100 || t < -4000 || t > 12500) {
++        error_setg(errp, "Battery 0..100 and temperature -4000..12500");
++        return;
++    }
++    if (s->connected && s->notify[0] && b != s->battery) {
++        uint8_t data[] = { 0x1b, 6, 0, b };
++        acl_reply(s, data, sizeof(data));
++    }
++    if (s->connected && s->notify[1] && t != s->temperature) {
++        uint8_t data[] = { 0x1b, 10, 0, t, t >> 8 };
++        acl_reply(s, data, sizeof(data));
++    }
++    s->battery = b;
++    s->temperature = t;
++}
++
++static char *peripherals(Object *obj, Error **errp)
++{
++    RtwBT *s = RTW_BT(obj);
++    QList *list = qlist_new();
++    for (int i = 2; i < ARRAY_SIZE(peer_names); i++) {
++        QDict *row = qdict_new();
++        qdict_put_int(row, "id", i);
++        qdict_put_str(row, "name", peer_names[i]);
++        qdict_put_bool(row, "paired", s->bonds[i][0] != 0);
++        qdict_put_bool(row, "connected", s->links[i].up);
++        if (i == 5) {
++            qdict_put_bool(row, "playing", s->links[i].playing);
++            qdict_put_int(row, "bytes", s->audio_bytes);
++        }
++        qlist_append(list, row);
++    }
++    GString *result = qobject_to_json(QOBJECT(list));
++    qobject_unref(list);
++    return g_string_free(result, false);
++}
++
++static void operate_peer(Object *obj, const char *value, Error **errp)
++{
++    RtwBT *s = RTW_BT(obj);
++    if (g_str_has_prefix(value, "forget-") && strlen(value) == 8 &&
++        value[7] >= '2' && value[7] <= '5') {
++        int id = value[7] - '0';
++        uint8_t backup[17];
++        memcpy(backup, s->bonds[id], sizeof(backup));
++        memset(s->bonds[id], 0, sizeof(backup));
++        if (!save_bonds(s)) {
++            memcpy(s->bonds[id], backup, sizeof(backup));
++            error_setg(errp, "Cannot persist Bluetooth pairing state");
++        } else if (s->links[id].up) {
++            uint8_t disc[] = { 0, id, 0, 0x13 };
++            memset(&s->links[id], 0, sizeof(s->links[id]));
++            event(s, 5, disc, sizeof(disc));
++        }
++        return;
++    }
++    bool key = !strcmp(value, "keyboard");
++    if (!key && strcmp(value, "mouse")) {
++        error_setg(errp, "Expected keyboard, mouse or forget-ID");
++        return;
++    }
++    int id = key ? 3 : 4;
++    RtwLink *link = &s->links[id];
++    for (int j = 0; j < 8; j++) {
++        if (link->cid[j] && link->psm[j] == 19) {
++            uint8_t report[9] = { 0xa1 };
++            if (key) {
++                report[3] = 4; /* HID A */
++            } else {
++                report[2] = 10;
++            }
++            l2_reply(s, id, link->cid[j], report, key ? 9 : 4);
++            if (key) {
++                report[3] = 0;
++                l2_reply(s, id, link->cid[j], report, 9);
++            }
++            return;
++        }
++    }
++    error_setg(errp, "HID interrupt channel is not connected");
++}
++
++static bool radio_open(RtwBT *s, Error **errp)
++{
++    if (!s->chip ||
++        !g_regex_match_simple("^8[0-9]{3}[abcd][esu]$", s->chip, 0, 0)) {
++        error_setg(errp, "Expected a Realtek chip name");
++        return false;
++    }
++    if (!load_bonds(s, errp) ||
++        !group_init(&s->peers, "bt", receive_adv, s, errp)) {
++        return false;
++    }
++    object_property_add_str(OBJECT(s), "radio-events", history, NULL);
++    snprintf((char *)s->name, sizeof(s->name), "RTL%s Bluetooth", s->chip);
++    object_property_add_str(OBJECT(s), "sensor", get_sensor, set_sensor);
++    object_property_add_str(OBJECT(s), "peripherals", peripherals,
++                            operate_peer);
++    s->battery = 85;
++    s->temperature = 2350;
++    s->adv_ms = 300;
++    s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, advertise, s);
++    s->scan_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, scan_sensor, s);
++    return true;
++}
++
++static void realize(USBDevice *dev, Error **errp)
++{
++    RtwBT *s = RTW_BT(dev);
++    if (!radio_open(s, errp)) {
++        return;
++    }
++    s->desc = (USBDesc) {
++        .id = { 0xbda, 0xb00c, 0x200, 1, 2, 3 },
++        .high = &high, .str = strings,
++    };
++    dev->usb_desc = &s->desc;
++    usb_desc_create_serial(dev);
++    usb_desc_init(dev);
++}
++
++static const Property props[] = {
++    DEFINE_PROP_STRING("bond-id", RtwBT, bond_id),
++    DEFINE_PROP_STRING("group", RtwBT, peers.group),
++    DEFINE_PROP_STRING("chip", RtwBT, chip),
++    DEFINE_PROP_UINT64("address", RtwBT, address, 0x028800000001),
++};
++
++static const VMStateDescription vmstate = {
++    .name = TYPE_RTW_BT, .unmigratable = true,
++};
++
++static void unrealize(USBDevice *dev)
++{
++    group_close(&RTW_BT(dev)->peers);
++    bt_reset(dev);
++    timer_free(RTW_BT(dev)->timer);
++    timer_free(RTW_BT(dev)->scan_timer);
++}
++
++static void class_init(ObjectClass *klass, const void *data)
++{
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    uc->product_desc = "Realtek Bluetooth Radio";
++    uc->realize = realize;
++    uc->unrealize = unrealize;
++    uc->handle_reset = bt_reset;
++    uc->handle_control = control;
++    uc->handle_data = transfer;
++    uc->handle_attach = usb_desc_attach;
++    dc->vmsd = &vmstate;
++    device_class_set_props(dc, props);
++}
++
++static const TypeInfo bt_type = {
++    .name = TYPE_RTW_BT, .parent = TYPE_USB_DEVICE,
++    .instance_size = sizeof(RtwBT), .class_init = class_init,
++};
++
++/*
++ * Three-wire UART for the SDIO combo modules. A virtual UART has no
++ * line errors. Negotiate one reliable frame in flight and no CRC.
++ */
++#define TYPE_RTW_H5 "chardev-rtw88-h5"
++OBJECT_DECLARE_SIMPLE_TYPE(RtwH5, RTW_H5)
++
++struct RtwH5 {
++    Chardev parent;
++    RtwBT *radio;
++    QEMUTimer *pump;
++    uint8_t buf[1030], seq, ack;
++    bool escape, waiting;
++    unsigned used;
++    GByteArray *out;
++};
++
++static void h5_frame(RtwH5 *h, unsigned type, const uint8_t *p, unsigned n)
++{
++    uint8_t hdr[] = { h->ack << 3, type | (n << 4), n >> 4, 0 };
++    uint8_t delim = 0xc0;
++    if (h->out->len > 2048) {
++        return;
++    }
++    if (type == 4 || type == 2) {
++        hdr[0] |= 0x80 | h->seq;
++        h->seq = (h->seq + 1) & 7;
++        h->waiting = true;
++    }
++    hdr[3] = ~(hdr[0] + hdr[1] + hdr[2]);
++    g_byte_array_append(h->out, &delim, 1);
++    for (unsigned i = 0; i < 4 + n; i++) {
++        uint8_t b = i < 4 ? hdr[i] : p[i - 4];
++        if (b == 0xc0 || b == 0xdb) {
++            uint8_t esc[] = { 0xdb, b == 0xc0 ? 0xdc : 0xdd };
++            g_byte_array_append(h->out, esc, 2);
++        } else {
++            g_byte_array_append(h->out, &b, 1);
++        }
++    }
++    g_byte_array_append(h->out, &delim, 1);
++}
++
++static void h5_pump(void *opaque)
++{
++    RtwH5 *h = opaque;
++    RtwBT *s = h->radio;
++    if (!h->waiting && !h->out->len) {
++        bool evt = !g_queue_is_empty(&s->events);
++        GByteArray *msg = g_queue_pop_head(evt ? &s->events : &s->acl);
++        if (msg) {
++            h5_frame(h, evt ? 4 : 2, msg->data, msg->len);
++            g_byte_array_unref(msg);
++        }
++    }
++    if (h->out->len) {
++        int room = qemu_chr_be_can_write(CHARDEV(h));
++        if (room > 0) {
++            unsigned n = MIN(room, h->out->len);
++            qemu_chr_be_write(CHARDEV(h), h->out->data, n);
++            g_byte_array_remove_range(h->out, 0, n);
++        }
++    }
++    if (h->out->len || (!h->waiting &&
++        (s->events.length || s->acl.length))) {
++        timer_mod(h->pump, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
++    }
++}
++
++static void h5_receive(RtwH5 *h)
++{
++    uint8_t *b = h->buf;
++    uint8_t *p = b + 4;
++    int type = b[1] & 15;
++    unsigned n = (b[1] >> 4) | (b[2] << 4);
++    if (h->used != n + 4 || (uint8_t)(b[0] + b[1] + b[2] + b[3]) != 255) {
++        return;
++    }
++    if (((b[0] >> 3) & 7) == h->seq) {
++        h->waiting = false;
++    }
++    if (type == 15 && n >= 2) {
++        if (p[0] == 1) {
++            const uint8_t sync[] = { 2, 0x7d };
++            h->seq = h->ack = 0;
++            h->waiting = false;
++            bt_reset(USB_DEVICE(h->radio));
++            g_byte_array_set_size(h->out, 0);
++            h5_frame(h, 15, sync, sizeof(sync));
++        } else if (p[0] == 3) {
++            const uint8_t reply[] = { 4, 0x7b, 1 };
++            h5_frame(h, 15, reply, sizeof(reply));
++        } else if (p[0] == 5) {
++            const uint8_t awake[] = { 6, 0xf9 };
++            h5_frame(h, 15, awake, sizeof(awake));
++        }
++    } else if ((b[0] & 0x80) && (b[0] & 7) == h->ack) {
++        h->ack = (h->ack + 1) & 7;
++        if (type == 1 && n >= 3 && p[2] == n - 3) {
++            command(h->radio, lduw_le_p(p), p + 3, n - 3);
++        } else if (type == 2) {
++            acl_request(h->radio, p, n);
++        }
++        h5_frame(h, 0, NULL, 0);
++    }
++    timer_mod(h->pump, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
++}
++
++static int h5_write(Chardev *chr, const uint8_t *buf, int len)
++{
++    RtwH5 *h = RTW_H5(chr);
++    for (int i = 0; i < len; i++) {
++        uint8_t b = buf[i];
++        if (b == 0xc0) {
++            if (h->used >= 4 && h->used <= sizeof(h->buf)) {
++                h5_receive(h);
++            }
++            h->used = 0;
++            h->escape = false;
++        } else if (b == 0xdb) {
++            h->escape = true;
++        } else if (h->used < sizeof(h->buf)) {
++            h->buf[h->used++] = h->escape ? (b == 0xdc ? 0xc0 : 0xdb) : b;
++            h->escape = false;
++        } else {
++            h->used = sizeof(h->buf) + 1;
++        }
++    }
++    return len;
++}
++
++static void h5_parse(QemuOpts *opts, ChardevBackend *backend, Error **errp)
++{
++    const char *spec = qemu_opt_get(opts, "path");
++    if (!spec || !g_regex_match_simple(
++            "^[0-9]{4}[abcd]s:[0-9a-fA-F]{12}(:[A-Za-z0-9_-]{0,32}(:[0-9]+-wlan[0-3])?)?$",
++            spec, 0, 0)) {
++        error_setg(errp, "Expected chip:address[:group] for RTW88 H5");
++        return;
++    }
++    backend->type = CHARDEV_BACKEND_KIND_PIPE;
++    ChardevHostdev *dev = g_new0(ChardevHostdev, 1);
++    backend->u.pipe.data = dev;
++    qemu_chr_parse_common(opts, qapi_ChardevHostdev_base(dev));
++    dev->device = g_strdup(spec);
++}
++
++static bool h5_open(Chardev *chr, ChardevBackend *backend, Error **errp)
++{
++    RtwH5 *h = RTW_H5(chr);
++    g_auto(GStrv) parts = g_strsplit(backend->u.pipe.data->device, ":", 4);
++    RtwBT *s = RTW_BT(object_new(TYPE_RTW_BT));
++    s->chip = g_strdup(parts[0]);
++    s->address = g_ascii_strtoull(parts[1], NULL, 16);
++    if (parts[2]) {
++        s->peers.group = *parts[2] ? g_strdup(parts[2]) : NULL;
++        s->bond_id = g_strdup(parts[3]);
++    }
++    if (!radio_open(s, errp)) {
++        object_unref(OBJECT(s));
++        return false;
++    }
++    h->out = g_byte_array_new();
++    h->radio = s;
++    s->uart = h->pump = timer_new_ms(QEMU_CLOCK_VIRTUAL, h5_pump, h);
++    object_property_add_alias(OBJECT(h), "peripherals", OBJECT(s),
++                              "peripherals");
++    object_property_add_alias(OBJECT(h), "sensor", OBJECT(s), "sensor");
++    object_property_add_alias(OBJECT(h), "radio-events", OBJECT(s),
++                              "radio-events");
++    return true;
++}
++
++static void h5_finalize(Object *obj)
++{
++    RtwH5 *h = RTW_H5(obj);
++    if (h->radio) {
++        unrealize(USB_DEVICE(h->radio));
++        timer_free(h->pump);
++        g_byte_array_unref(h->out);
++        object_unref(OBJECT(h->radio));
++    }
++}
++
++static void h5_class_init(ObjectClass *klass, const void *data)
++{
++    ChardevClass *cc = CHARDEV_CLASS(klass);
++    cc->chr_parse = h5_parse;
++    cc->chr_open = h5_open;
++    cc->chr_write = h5_write;
++}
++
++static const TypeInfo h5_type = {
++    .name = TYPE_RTW_H5, .parent = TYPE_CHARDEV,
++    .instance_size = sizeof(RtwH5), .class_init = h5_class_init,
++    .instance_finalize = h5_finalize,
++};
++
++static void register_bt(void)
++{
++    type_register_static(&bt_type);
++    type_register_static(&h5_type);
++}
++type_init(register_bt)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index e2bae919f9..2567f41925 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -1,5 +1,9 @@
+ hw_usb_modules = {}
+ 
++if host_os == 'linux'
++  system_ss.add(when: 'CONFIG_USB', if_true: files('dev-rtw88-bt.c'))
++endif
++
+ # usb subsystem core
+ system_ss.add(when: 'CONFIG_USB', if_true: files(
+   'bus.c',
+diff --git a/include/hw/net/rtw88-group.h b/include/hw/net/rtw88-group.h
+new file mode 100644
+index 0000000000..0fb1faf6c7
+--- /dev/null
++++ b/include/hw/net/rtw88-group.h
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_NET_RTW88_GROUP_H
++#define HW_NET_RTW88_GROUP_H
++
++#include <sys/un.h>
++#include "qemu/main-loop.h"
++#include "qapi/error.h"
++
++typedef struct RtwGroup {
++    char *group;
++    const char *kind;
++    int peer_fd;
++    unsigned peer_slot;
++} RtwGroup;
++
++#define RADIO_MEMBERS 16
++static socklen_t peer_address(RtwGroup *s, struct sockaddr_un *un,
++                              unsigned slot)
++{
++    un->sun_family = AF_UNIX;
++    un->sun_path[0] = 0;
++    unsigned n = snprintf(un->sun_path + 1, sizeof(un->sun_path) - 1,
++                          "rtw88-%s-%u-%s-%u", s->kind, geteuid(),
++                          s->group, slot);
++    return offsetof(struct sockaddr_un, sun_path) + 1 + n;
++}
++
++static void group_send(RtwGroup *s, const uint8_t *pkt, size_t len_pkt)
++{
++    if (s->peer_fd < 0) {
++        return;
++    }
++    for (unsigned i = 0; i < RADIO_MEMBERS; i++) {
++        if (i != s->peer_slot) {
++            struct sockaddr_un un;
++            socklen_t len = peer_address(s, &un, i);
++            sendto(s->peer_fd, pkt, len_pkt, MSG_DONTWAIT,
++                   (struct sockaddr *)&un, len);
++        }
++    }
++}
++
++static ssize_t group_read(RtwGroup *s, uint8_t *pkt, size_t capacity)
++{
++    struct sockaddr_un un;
++    socklen_t size = sizeof(un);
++    ssize_t len = recvfrom(s->peer_fd, pkt, capacity, MSG_DONTWAIT | MSG_TRUNC,
++                           (struct sockaddr *)&un, &size);
++    if (len <= 0 || len > capacity) {
++        return -1;
++    }
++    for (unsigned i = 0; i < RADIO_MEMBERS; i++) {
++        struct sockaddr_un src;
++        if (i != s->peer_slot && size == peer_address(s, &src, i) &&
++            !memcmp(src.sun_path, un.sun_path,
++                    size - offsetof(struct sockaddr_un, sun_path))) {
++            return len;
++        }
++    }
++    return -1;
++}
++
++static bool group_init(RtwGroup *s, const char *kind, IOHandler *cb,
++                       void *opaque, Error **errp)
++{
++    s->kind = kind;
++    s->peer_fd = -1;
++    if (!s->group) {
++        return true;
++    }
++    if (!g_regex_match_simple("^[A-Za-z0-9_-]{1,32}$", s->group, 0, 0)) {
++        error_setg(errp, "Invalid RTW88 radio group");
++        return false;
++    }
++    s->peer_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++    if (s->peer_fd < 0) {
++        error_setg_errno(errp, errno, "Cannot create RTW88 group socket");
++        return false;
++    }
++    for (unsigned i = 0; i < RADIO_MEMBERS; i++) {
++        struct sockaddr_un un;
++        socklen_t len = peer_address(s, &un, i);
++        if (!bind(s->peer_fd, (struct sockaddr *)&un, len)) {
++            s->peer_slot = i;
++            qemu_set_fd_handler(s->peer_fd, cb, NULL, opaque);
++            return true;
++        }
++    }
++    error_setg_errno(errp, errno, "Cannot join RTW88 radio group");
++    close(s->peer_fd);
++    s->peer_fd = -1;
++    return false;
++}
++
++static void group_close(RtwGroup *s)
++{
++    if (s->peer_fd >= 0) {
++        qemu_set_fd_handler(s->peer_fd, NULL, NULL, NULL);
++        close(s->peer_fd);
++        s->peer_fd = -1;
++    }
++}
++
++#endif
+diff --git a/include/hw/sd/sd.h b/include/hw/sd/sd.h
+index d12f24955a..ed0d8d7d9e 100644
+--- a/include/hw/sd/sd.h
++++ b/include/hw/sd/sd.h
+@@ -136,12 +136,16 @@ struct SDCardClass {
+     const struct SDProto *proto;
+ };
+ 
++#define TYPE_SD_BUS_DEVICE "sd-bus-device"
++DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SD_BUS_DEVICE, TYPE_SD_BUS_DEVICE)
++
+ #define TYPE_SD_BUS "sd-bus"
+ OBJECT_DECLARE_TYPE(SDBus, SDBusClass,
+                     SD_BUS)
+ 
+ struct SDBus {
+     BusState qbus;
++    bool card_irq;
+ };
+ 
+ struct SDBusClass {
+@@ -152,6 +156,7 @@ struct SDBusClass {
+     /* These methods are called by the SD device to notify the controller
+      * when the card insertion or readonly status changes
+      */
++    void (*irq_changed)(DeviceState *dev);
+     void (*set_inserted)(DeviceState *dev, bool inserted);
+     void (*set_readonly)(DeviceState *dev, bool readonly);
+ };
+@@ -225,6 +230,7 @@ void sdbus_reparent_card(SDBus *from, SDBus *to);
+ 
+ /* Functions to be used by SD devices to report back to qdevified controllers */
+ void sdbus_set_inserted(SDBus *sd, bool inserted);
++void sdbus_set_card_irq(SDBus *sd, bool level);
+ void sdbus_set_readonly(SDBus *sd, bool inserted);
+ 
+ #endif /* HW_SD_H */
+diff --git a/tests/functional/x86_64/meson.build b/tests/functional/x86_64/meson.build
+index 1ed10ad6c2..07e86d85ca 100644
+--- a/tests/functional/x86_64/meson.build
++++ b/tests/functional/x86_64/meson.build
+@@ -16,6 +16,7 @@ tests_x86_64_system_quick = [
+   'mem_addr_space',
+   'migration',
+   'pc_cpu_hotplug_props',
++  'rtw88',
+   'virtio_version',
+   'vmstate',
+ ]
+diff --git a/tests/functional/x86_64/rtw88_bt_guest.py b/tests/functional/x86_64/rtw88_bt_guest.py
+new file mode 100644
+index 0000000000..21104746fd
+--- /dev/null
++++ b/tests/functional/x86_64/rtw88_bt_guest.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Run as root in an isolated Linux guest with two powered-down radios.
++
++Use USB hci0 and H5 hci1 in the same otherwise empty radio group.
++Attach hci1 with hciattach before running this script with python3.
++"""
++
++import ctypes
++import select
++import socket
++import struct
++import time
++
++
++def bind(i):
++    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
++    # sockaddr_hci with HCI_CHANNEL_USER for exclusive test access.
++    a = struct.pack("HHH", socket.AF_BLUETOOTH, i, 1)
++    lib = ctypes.CDLL(None, use_errno=True)
++    if lib.bind(s.fileno(), a, len(a)):
++        raise OSError(ctypes.get_errno())
++    s.settimeout(3)
++    return s
++
++
++def cmd(s, op, h="", err=0):
++    p = bytes.fromhex(h)
++    s.send(struct.pack("<BHB", 1, op, len(p)) + p)
++    while True:
++        d = s.recv(1000)
++        if d[:2] == bytes([4, 14]):
++            assert d[6] == err, (hex(op), d.hex())
++            return d[7:]
++        if d[:2] == bytes([4, 15]):
++            assert d[3] == err, (hex(op), d.hex())
++            return
++
++
++a, b = bind(0), bind(1)
++for s in [a, b]:
++    cmd(s, 0xC03)
++    print("ADDR", cmd(s, 0x1009).hex())
++
++
++def reports(s, t):
++    end = time.monotonic() + t
++    out = []
++    while (
++        time.monotonic() < end
++        and select.select([s], [], [], max(0, end - time.monotonic()))[0]
++    ):
++        d = s.recv(1000)
++        if d[1] == 62:
++            out.append(d[5])
++    return out
++
++
++def payload(s, op, h):
++    data = bytes([len(h) // 2]) + bytes.fromhex(h)
++    cmd(s, op, data.ljust(32, bytes(1)).hex())
++
++
++payload(a, 0x2008, "020106")
++payload(a, 0x2009, "03094142")
++cmd(a, 0x200A, "01")
++cmd(b, 0x200B, "00100010000000")
++cmd(b, 0x200C, "0101")
++r = reports(b, 1.1)
++print("PASSIVE", r)
++assert sorted(r) == [0, 0]
++print(1, "passive duplicates")
++cmd(b, 0x200B, "01100010000000", 12)
++cmd(b, 0x200C, "0000")
++cmd(b, 0x200B, "01100010000000")
++cmd(b, 0x200C, "0101")
++r = reports(b, 0.85)
++assert sorted(r) == [0, 0, 4], r
++print(2, "active scan")
++payload(a, 0x2008, "020105")
++assert reports(b, 0.6) == [0]
++print(3, "changed payload")
++cmd(a, 0x200A, "00")
++cmd(a, 0x2006, "a000a0000300000000000000000700")
++cmd(a, 0x200A, "01")
++assert reports(b, 0.45) == [3]
++print(4, "non scannable")
++cmd(b, 0x200C, "0100")
++assert reports(b, 0.51).count(3) >= 4
++print(5, "100ms interval")
++cmd(b, 0x200C, "0000")
++cmd(a, 0x200A, "00")
++cmd(b, 0x200B, "01100011000000", 18)
++cmd(b, 0x200B, "01030003000000", 18)
++cmd(b, 0x200C, "0102", 18)
++print(6, "scan limits")
++cmd(a, 0x2006, "a00090000300000000000000000700", 18)
++cmd(a, 0x2006, "a000a0000300000000000000000000", 18)
++cmd(a, 0x200A, "02", 18)
++print(7, "invalid advertising")
++cmd(a, 0x2006, "a000a0000201000000000000000700")
++cmd(a, 0x200A, "01", 18)
++cmd(a, 0x2005, "1122334455c1")
++cmd(a, 0x200A, "01")
++cmd(a, 0x2005, "1122334455c2", 12)
++cmd(b, 0x200C, "0101")
++assert sorted(reports(b, 0.65)) == [0, 2, 4]
++print(8, "random scannable")
++cmd(a, 0xC03)
++cmd(b, 0xC03)
++cmd(b, 0x200C, "0101")
++assert reports(b, 0.7) == [0]
++cmd(b, 0x200C, "0000")
++print(9, "controller reset")
++cmd(a, 0xC1A, "03")
++cmd(a, 0xC1A, "04", 18)
++assert cmd(a, 0xC19) == bytes([3])
++print(10, "classic scan")
++
++
++def connect(s):
++    cmd(s, 0x200D, "10001000000001000011880200180028000000f40100000000")
++    d = s.recv(1000)
++    assert d[1] == 62 and d[4] == 0, d.hex()
++
++
++def att(s, h, expected):
++    p = bytes.fromhex(h)
++    s.send(struct.pack("<BHHHH", 2, 1, 4 + len(p), len(p), 4) + p)
++    if not expected:
++        return
++    while True:
++        d = s.recv(1024)
++        if d[0] == 2:
++            break
++    assert d[9:].hex() == expected, (h, d.hex(), expected)
++
++
++connect(b)
++att(b, "020002", "031700")
++att(b, "0a0300", "0b5254572053656e736f72")
++print(11, "H5 MTU+name")
++att(b, "100100ffff0028", "1106010003000018040007000f1808000b001a18")
++print(12, "service groups")
++att(b, "100100ffff0328", "0110010010")
++att(b, "100100ffff0128", "011001000a")
++print(13, "unsupported and absent groups")
++att(b, "040000ffff", "0104000001")
++att(b, "08090007000328", "0108090001")
++print(14, "handle ranges")
++att(b, "080100fffffb349b5f8000008000100000192a0000", "0903060055")
++print(15, "128-bit UUID")
++att(b, "12070001", "011207000d")
++att(b, "120b000200", "01120b0013")
++att(b, "12060000", "0112060003")
++print(16, "CCC errors")
++att(b, "5207000100", None)
++att(b, "0a0700", "0b0100")
++att(b, "0a0b00", "0b0000")
++print(17, "write command")
++cmd(b, 0x406, "010013")
++assert b.recv(1024)[1] == 5
++connect(b)
++att(b, "0a0700", "0b0000")
++print(18, "reconnect")
++connect(a)
++att(a, "0a0a00", "0b2e09")
++att(a, "120b000100", "13")
++att(b, "0a0b00", "0b0000")
++print(19, "USB isolation")
++att(a, "0407000b00", "05010700022908000028090003280a006e2a0b000229")
++att(a, "0a", "010a000004")
++print(20, "descriptor enumeration and malformed read")
++print("PASS")
+diff --git a/tests/functional/x86_64/test_rtw88.py b/tests/functional/x86_64/test_rtw88.py
+new file mode 100755
+index 0000000000..7ad5c29697
+--- /dev/null
++++ b/tests/functional/x86_64/test_rtw88.py
+@@ -0,0 +1,205 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Check mixed RTW88 transports, runtime RSSI and reset semantics."""
++
++import json
++
++from qemu.machine import QEMUQtestMachine
++from qemu_test import QemuSystemTest
++
++
++class WirelessTest(QemuSystemTest):
++    def test_local_calibration(self):
++        for chip in ('8812ae', '8821ae', '8814ae'):
++            with self.subTest(chip=chip), QEMUQtestMachine(self.qemu_bin) as vm:
++                vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                            '-device', f'rtw88-pcie,chip={chip},addr=4')
++                vm.launch()
++                for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                    vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                    vm.qtest(f'outl 0xcfc {value}')
++                if chip == '8814ae':
++                    vm.qtest('writel 0xe0001b00 0xf8000011')
++                    result = vm.qtest('readl 0xe0001b00')
++                    self.assertEqual(int(result.split()[1], 0), 0xf8000010)
++                else:
++                    result = vm.qtest('readw 0xe000041a')
++                    self.assertEqual(int(result.split()[1], 0) & 0x30, 0x30)
++                if chip == '8812ae':
++                    for trigger, ready in [(0xfa, 0), (0xf8, 0x400)]:
++                        vm.qtest(f'writel 0xe0000980 {trigger << 24}')
++                        for reg in (0xd00, 0xd40):
++                            result = vm.qtest(f'readl {0xe0000000 + reg}')
++                            self.assertEqual(int(result.split()[1], 0) & 0x400,
++                                             ready)
++
++    def test_iqk_completion(self):
++        for chip in ('8821ce', '8822be', '8822ce'):
++            with self.subTest(chip=chip), QEMUQtestMachine(self.qemu_bin) as vm:
++                vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                            '-device', f'rtw88-pcie,chip={chip},addr=4')
++                vm.launch()
++                for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                    vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                    vm.qtest(f'outl 0xcfc {value}')
++                # One H2C descriptor pointing to an IQK command.
++                for addr, value in [(0x10008, 9), (0x1000c, 0x11000),
++                                    (0x11002, 14), (0xe0001320, 0x10000),
++                                    (0xe0001328, 4), (0xe000132c, 1)]:
++                    vm.qtest(f'writel {addr} {value}')
++                rf = vm.qtest('readl 0xe0002820')
++                cip = vm.qtest('readb 0xe0002d9c')
++                self.assertEqual(int(rf.split()[1], 0),
++                                 0 if chip == '8822ce' else 0xabcde)
++                self.assertEqual(int(cip.split()[1], 0),
++                                 0xaa if chip == '8822ce' else 0)
++
++    def test_high_dma(self):
++        # Keep both rings and all buffers above the signed 32-bit boundary.
++        with QEMUQtestMachine(self.qemu_bin) as vm:
++            vm.add_args('-machine', 'q35', '-nodefaults', '-S', '-m', '2560M',
++                        '-device', 'rtw88-pcie,chip=8821ce,addr=4')
++            vm.launch()
++            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                vm.qtest(f'outl 0xcfc {value}')
++            vm.qtest('writew 0xe0000382 4')
++            for addr, value in [(0x80000000, 2048), (0x80000004, 0x94424040),
++                                (0x81000004, 0x82000000), (0x81000008, 16),
++                                (0x8100000c, 0x83000000), (0x82000008, 8 << 16),
++                                (0x82000018, 0x4c), (0xe0000338, 0x80000000),
++                                (0xe0000318, 0x81000000), (0xe0000384, 4),
++                                (0xe00003a0, 1), (0xe00000b4, 4),
++                                (0xe00000b0, 1)]:
++                vm.qtest(f'writel {addr} {value}')
++            for addr, value in [(0xe00003a2, 1), (0xe00003b6, 1),
++                                (0x94424060, 0x4c)]:
++                result = vm.qtest(f'readw {addr}')
++                self.assertEqual(int(result.split()[1], 0), value)
++
++    def test_power_ack(self):
++        with QEMUQtestMachine(self.qemu_bin) as vm:
++            vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                        '-device', 'rtw88-pcie,chip=8822ce,addr=4')
++            vm.launch()
++            # Map BAR2 on 00:04.0 and enable memory decoding.
++            vm.qtest('outl 0xcf8 0x80002018')
++            vm.qtest('outl 0xcfc 0xe0000000')
++            vm.qtest('outl 0xcf8 0x80002004')
++            vm.qtest('outw 0xcfc 2')
++            for request, expected in [(0xc1, 0x81), (0x00, 0x81),
++                                      (0x40, 0x00), (0xd1, 0x91)]:
++                vm.qtest(f'writeb 0xe00003d9 {request}')
++                result = vm.qtest('readb 0xe00003da')
++                self.assertEqual(int(result.split()[1], 0), expected)
++            vm.qtest('writeb 0xe0000604 0x81')
++            for mode, expected in [(0x120, 0x81), (0x20, 1)]:
++                vm.qtest(f'writel 0xe00001d0 {mode}')
++                result = vm.qtest('readb 0xe0000604')
++                self.assertEqual(int(result.split()[1], 0), expected)
++
++    def test_tx_pages(self):
++        for chip, pages in [
++            ('8821ce', [(i, i + 2) for i in range(0x230, 0x240, 4)]),
++            ('8812ae', [(0x200, 0x204), (0x201, 0x205),
++                        (0x214, 0x215), (0x216, 0x217)]),
++        ]:
++            with QEMUQtestMachine(self.qemu_bin) as vm:
++                vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                            '-device', f'rtw88-pcie,chip={chip},addr=4')
++                vm.launch()
++                vm.qtest('outl 0xcf8 0x80002018')
++                vm.qtest('outl 0xcfc 0xe0000000')
++                vm.qtest('outl 0xcf8 0x80002004')
++                vm.qtest('outw 0xcfc 2')
++                for n, (reserved, avail) in enumerate(pages, 1):
++                    vm.qtest(f'writeb {0xe0000000 + reserved} {n}')
++                for n, (_, avail) in enumerate(pages, 1):
++                    result = vm.qtest(f'readb {0xe0000000 + avail}')
++                    self.assertEqual(int(result.split()[1], 0), n)
++
++    def test_pci_ccx(self):
++        with QEMUQtestMachine(self.qemu_bin) as vm:
++            vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                        '-device', 'rtw88-pcie,chip=8821ce,addr=4')
++            vm.launch()
++            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                vm.qtest(f'outl 0xcfc {value}')
++            # One RX buffer and a short TX control frame requesting CCX.
++            for addr, value in [(0x10000, 2048), (0x10004, 0x11000),
++                                (0x12004, 0x13000), (0x12008, 16),
++                                (0x1200c, 0x14000), (0x13008, 8 << 16),
++                                (0x13018, 0x4c), (0xe0000338, 0x10000),
++                                (0xe0000318, 0x12000), (0xe0000384, 4),
++                                (0xe00003a0, 1)]:
++                vm.qtest(f'writel {addr} {value}')
++            vm.qtest('writew 0xe0000382 4')
++            for reg, value, pos in [(0xb4, 8, 0), (0xb0, 1, 0),
++                                    (0xb0, 0, 0), (0xb4, 4, 0),
++                                    (0xb0, 1, 1), (0xb0, 1, 1)]:
++                vm.qtest(f'writel {0xe0000000 + reg} {value}')
++                result = vm.qtest('readw 0xe00003b6')
++                self.assertEqual(int(result.split()[1], 0), pos)
++            result = vm.qtest('readb 0x11020')
++            self.assertEqual(int(result.split()[1], 0), 0x4c)
++
++    def test_mixed_radios(self):
++        self.set_machine('q35')
++        self.vm.add_args(
++            '-nodefaults', '-S',
++            '-device', 'qemu-xhci,id=x',
++            '-device', 'sdhci-pci,id=sdhci,sd-spec-version=3',
++            '-device', 'rtw88-pcie,id=wlan0,chip=8822ce',
++            '-device', 'rtw88-usb,id=wlan1,chip=8821cu,bus=x.0',
++            '-device', 'rtw88-sdio,id=wlan2,chip=8723ds',
++            '-chardev', 'rtw88-h5,id=h5,path=8723ds:028800000002:test',
++            '-device', 'pci-serial,chardev=h5',
++            '-device', 'rtw88-bt,id=bt-wlan0,chip=8822ce,bus=x.0')
++        self.vm.launch()
++        radios = [dict(path=f'/machine/peripheral/wlan{i}', property='air')
++                  for i in range(3)]
++
++        def read(radio):
++            return json.loads(self.vm.cmd('qom-get', **radio))
++
++        for radio, count in zip(radios, (12, 12, 6)):
++            self.assertEqual(len(read(radio)), count)
++        bt = dict(path='/machine/peripheral/bt-wlan0', property='sensor')
++        self.assertEqual(read(bt), {'battery': 85, 'temperature': 2350})
++        serial = dict(path='/chardevs/h5', property='sensor')
++        self.assertEqual(read(serial), read(bt))
++        for endpoint in (bt, serial):
++            peers = {**endpoint, 'property': 'peripherals'}
++            self.assertEqual([p['id'] for p in read(peers)], [2, 3, 4, 5])
++            self.vm.cmd('qom-set', value='forget-3', **peers)
++            self.assertIn('error', self.vm.qmp('qom-set', value='keyboard',
++                                               **peers))
++            self.assertEqual(read({**endpoint, 'property': 'radio-events'}), [])
++        changed = {'battery': 0, 'temperature': -4000}
++        self.vm.cmd('qom-set', value=json.dumps(changed), **bt)
++        for key, value in [('battery', 101), ('temperature', 12501)]:
++            result = self.vm.qmp('qom-set', **bt,
++                                 value=json.dumps({**changed, key: value}))
++            self.assertIn('error', result)
++        original = read(radios[0])
++        edited = read(radios[0])
++        edited[0].update(ssid='测试', rssi=-100)
++        self.vm.cmd('qom-set', value=json.dumps(edited), **radios[0])
++        for invalid in (edited * 2, [dict(edited[0], rssi=0)],
++                        [dict(edited[0], channel=35)]):
++            result = self.vm.qmp('qom-set', value=json.dumps(invalid),
++                                 **radios[0])
++            self.assertIn('error', result)
++        self.vm.cmd('system_reset')
++        self.vm.event_wait('RESET')
++        self.assertEqual(read(bt), changed)
++        self.assertEqual(read(serial), {'battery': 85, 'temperature': 2350})
++        self.assertEqual(read(radios[0]), edited)
++        self.assertEqual(read(radios[1]), original)
++        self.vm.cmd('qom-set', value=json.dumps(original), **radios[0])
++        self.assertEqual(read(radios[0]), original)
++
++
++if __name__ == '__main__':
++    QemuSystemTest.main()

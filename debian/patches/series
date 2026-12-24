@@ -102,6 +102,7 @@ pve/9019-usb4-dock-enumeration.patch
 pve/9020-fixed-monitor.patch
 pve/9021-storage-health.patch
 pve/9022-usb4-dock-pcie.patch
+pve/9023-rtw88.patch
 pve/9024-usb4-link-control.patch
 pve/9025-usb4-display-budget.patch
 pve/9026-usb4-peer-budget.patch
