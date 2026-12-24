@@ -50,6 +50,14 @@ $(BUILDDIR): submodule
 	cp -a $(SRCDIR) $@.tmp
 	git -C $@.tmp clean -xdfi
 	cp -a debian $@.tmp/debian
+	# Stage the pinned hostapd source before the offline Debian build.
+	if test -n "$(RTW88_WPA_SOURCE)"; then \
+	    cp "$(RTW88_WPA_SOURCE)" $@.tmp/wpa_2.10.orig.tar.xz; \
+	else \
+	    curl -fsSL --retry 3 https://deb.debian.org/debian/pool/main/w/wpa/wpa_2.10.orig.tar.xz \
+	        -o $@.tmp/wpa_2.10.orig.tar.xz; \
+	fi
+	echo 'b39f85be9d8fd58adee1acae3735ec0a1f7bdc460fe3f6fd76a1d57e9ac910c6  $@.tmp/wpa_2.10.orig.tar.xz' | sha256sum -c -
 	rm -rf $@.tmp/roms/edk2 # packaged separately
 	rm -rf $@.tmp/pc-bios/dtb
 	find $@.tmp/pc-bios -type f | grep $(BLOB_PURGE_FILTER) | xargs rm -f

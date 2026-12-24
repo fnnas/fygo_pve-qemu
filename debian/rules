@@ -95,6 +95,7 @@ build-stamp: ${BUILDDIR}/config.status
 
 	# Add here commands to compile the package.
 	# Match the namespace paths emitted by QEMU in the bundled PC BIOS.
+	$(MAKE) -C contrib/rtw88 WPA_SOURCE=$(CURDIR)/wpa_2.10.orig.tar.xz
 	$(MAKE) -C roms build-custom-seabios-256k PYTHON=python3
 	$(MAKE)
 
@@ -106,6 +107,7 @@ clean:
 	dh_testdir
 	dh_testroot
 	rm -f build-stamp
+	rm -rf contrib/rtw88/build
 
 	# Add here commands to clean up before the build process.
 	-$(MAKE) distclean
@@ -121,6 +123,8 @@ install: build
 
 	# Add here commands to install the package into debian/pve-kvm.
 	$(MAKE) DESTDIR=$(destdir) install
+	install -Dm755 contrib/rtw88/build/hostapd/hostapd $(destdir)/usr/lib/kvm/rtw88-ap
+	install -Dm644 contrib/rtw88/build/COPYING $(destdir)/usr/share/doc/$(PACKAGE)/rtw88-hostapd.COPYING
 
 	# Remove things we don't package at all, would be a "kvm-dev" package
 	rm -Rf $(destdir)/usr/include/linux/
