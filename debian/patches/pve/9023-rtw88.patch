@@ -1,7 +1,7 @@
 Description: Simulate RTW88 wireless adapters and Bluetooth companions
 Origin: vendor, QEMU v11.0.3_hw/rtw88
 X-QEMU-Base-Commit: 8d791ea6f402c133008f4c0190aba529afc8cf95
-X-QEMU-Commit: 6b76513ab90bb1b25f90bb15601206539869ddba
+X-QEMU-Commit: 828aa5949ad577495992ba6fadf23ea29f287d73
 Forwarded: not-needed
 
 diff --git a/contrib/rtw88/Makefile b/contrib/rtw88/Makefile
@@ -152,6 +152,66 @@ index 0000000000..2101ed5aef
 +CONFIG_NO_DUMP_STATE=y
 +CONFIG_L2_PACKET=none
 +NEED_AP_MLME=y
+diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+index d476a55bb8..d0a723b86c 100644
+--- a/hw/isa/lpc_ich9.c
++++ b/hw/isa/lpc_ich9.c
+@@ -593,8 +593,35 @@ static void ich9_lpc_config_write(PCIDevice *d,
+     }
+ }
+ 
+-static void ich9_lpc_reset(DeviceState *qdev)
++/*
++ * Some firmware resumes directly into the OS without reprogramming
++ * PMBASE. Opt in to retaining the existing mapping across S3 only.
++ * A cold reset must still leave ACPI decoding disabled.
++ */
++static void ich9_lpc_reset_enter(Object *obj, ResetType type)
++{
++    ICH9LPCState *lpc = ICH9_LPC_DEVICE(obj);
++
++    if (type == RESET_TYPE_WAKEUP && lpc->keep_s3_pmbase) {
++        lpc->s3_pmbase = pci_get_long(lpc->d.config + ICH9_LPC_PMBASE);
++        lpc->s3_acpi_ctrl = lpc->d.config[ICH9_LPC_ACPI_CTRL];
++    }
++}
++
++static void ich9_lpc_reset_exit(Object *obj, ResetType type)
++{
++    ICH9LPCState *lpc = ICH9_LPC_DEVICE(obj);
++
++    if (type == RESET_TYPE_WAKEUP && lpc->keep_s3_pmbase) {
++        pci_set_long(lpc->d.config + ICH9_LPC_PMBASE, lpc->s3_pmbase);
++        lpc->d.config[ICH9_LPC_ACPI_CTRL] = lpc->s3_acpi_ctrl;
++        ich9_lpc_pmbase_sci_update(lpc);
++    }
++}
++
++static void ich9_lpc_reset_hold(Object *obj, ResetType type)
+ {
++    DeviceState *qdev = DEVICE(obj);
+     PCIDevice *d = PCI_DEVICE(qdev);
+     ICH9LPCState *lpc = ICH9_LPC_DEVICE(d);
+     uint32_t rcba_old = pci_get_long(d->config + ICH9_LPC_RCBA);
+@@ -836,6 +863,7 @@ static const VMStateDescription vmstate_ich9_lpc = {
+ };
+ 
+ static const Property ich9_lpc_properties[] = {
++    DEFINE_PROP_BOOL("x-s3-keep-pmbase", ICH9LPCState, keep_s3_pmbase, false),
+     DEFINE_PROP_BOOL("noreboot", ICH9LPCState, pin_strap.spkr_hi, false),
+     DEFINE_PROP_BOOL("smm-compat", ICH9LPCState, pm.smm_compat, false),
+     DEFINE_PROP_BOOL("smm-enabled", ICH9LPCState, pm.smm_enabled, false),
+@@ -893,7 +921,9 @@ static void ich9_lpc_class_init(ObjectClass *klass, const void *data)
+     AcpiDevAmlIfClass *amldevc = ACPI_DEV_AML_IF_CLASS(klass);
+ 
+     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
+-    device_class_set_legacy_reset(dc, ich9_lpc_reset);
++    RESETTABLE_CLASS(klass)->phases.enter = ich9_lpc_reset_enter;
++    RESETTABLE_CLASS(klass)->phases.hold = ich9_lpc_reset_hold;
++    RESETTABLE_CLASS(klass)->phases.exit = ich9_lpc_reset_exit;
+     k->realize = ich9_lpc_realize;
+     dc->vmsd = &vmstate_ich9_lpc;
+     device_class_set_props(dc, ich9_lpc_properties);
 diff --git a/hw/net/meson.build b/hw/net/meson.build
 index 3102587469..3c94198730 100644
 --- a/hw/net/meson.build
@@ -169,10 +229,10 @@ index 3102587469..3c94198730 100644
  system_ss.add(when: 'CONFIG_PCNET_PCI', if_true: files('pcnet-pci.c'))
 diff --git a/hw/net/rtw88.c b/hw/net/rtw88.c
 new file mode 100644
-index 0000000000..aa551fc33f
+index 0000000000..9f483b1fad
 --- /dev/null
 +++ b/hw/net/rtw88.c
-@@ -0,0 +1,2887 @@
+@@ -0,0 +1,3049 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Realtek RTW88 simulated radios. Register and transport behavior follows
@@ -209,6 +269,11 @@ index 0000000000..aa551fc33f
 +#include "qobject/qstring.h"
 +
 +#define RTW_MAX_AP 32
++/*
++ * main.c advertises VHT MPDUs up to 11454 bytes. Forward aggregates
++ * intact between peers so mac80211 can validate and split subframes.
++ */
++#define RTW_MAX_MPDU 11454
 +#define RTW_DEFAULT_PASSWORD "password12345"
 +typedef enum Security {
 +    OPEN_AP, WEP_AP, WPA_AP, WPA2_AP, WPA3_AP, MIXED_AP, SECURITY_COUNT
@@ -259,6 +324,9 @@ index 0000000000..aa551fc33f
 +    uint16_t bt_tx, bt_rx;
 +    bool bt_queried;
 +    uint8_t bt_lna;
++    uint8_t tdma[5];
++    uint8_t bt_power, bt_ignore, tdma_slot, slot_extend;
++    uint32_t coex_channel, toggle[2];
 +    uint8_t lte[256][4];
 +    RtwGroup peers;
 +    unsigned ad_len;
@@ -292,10 +360,11 @@ index 0000000000..aa551fc33f
 +    int auth_fd;
 +    int64_t next_start;
 +    uint32_t wake_cam[256];
++    bool wake_rx;
 +    uint8_t wow, remote_wake;
 +    uint8_t regs[0x10000];
 +    uint8_t dbi[4096];
-+    uint8_t efuse[64];
++    uint8_t efuse[80];
 +} Rtw88;
 +
 +struct RtwPCI {
@@ -307,6 +376,9 @@ index 0000000000..aa551fc33f
 +    USBDevice parent_obj;
 +    Rtw88 radio;
 +    USBDesc desc;
++    USBDescDevice high;
++    USBDescConfig config;
++    bool resuming;
 +};
 +
 +struct RtwSD {
@@ -343,6 +415,9 @@ index 0000000000..aa551fc33f
 +    memset(s->pci_reports, 0, sizeof(s->pci_reports));
 +}
 +
++/* RF_T_METER is a six-bit calibration code, not degrees Celsius. */
++#define RTW_THERMAL_REF 32
++
 +static void rtw_reset(DeviceState *dev)
 +{
 +    Rtw88 *s = radio(OBJECT(dev));
@@ -371,6 +446,9 @@ index 0000000000..aa551fc33f
 +    s->bt_flags = 0;
 +    s->bt_queried = false;
 +    s->bt_lna = 0;
++    memset(s->tdma, 0, sizeof(s->tdma));
++    s->bt_power = s->bt_ignore = s->tdma_slot = s->slot_extend = 0;
++    s->coex_channel = s->toggle[0] = s->toggle[1] = 0;
 +    s->regs[0x7c3] = s->regs[0x1703] = BIT(5);
 +    if (s->bt_peer) {
 +        s->regs[0x6a] |= BIT(2);
@@ -386,6 +464,13 @@ index 0000000000..aa551fc33f
 +    }
 +    stl_le_p(s->regs + 0xf0, (s->id == 0xc821 || single_band(s) ||
 +                            s->id == 0x8821) ? 0x3000 : 0x08003000);
++    /* Match the factory baseline at reset, before the first RF trigger. */
++    if (s->id == 0xc822) {
++        stl_le_p(s->regs + 0x3d08, RTW_THERMAL_REF << 1);
++        stl_le_p(s->regs + 0x4d08, RTW_THERMAL_REF << 1);
++    } else if (!single_band(s)) {
++        stl_le_p(s->regs + 0x2908, RTW_THERMAL_REF << 10);
++    }
 +    /* Unity digital gain (Q10) and completed calibration. */
 +    stl_le_p(s->regs + 0x1bfc, 0x84000000);
 +}
@@ -540,7 +625,8 @@ index 0000000000..aa551fc33f
 +        GBytes *event = it->data;
 +        const uint8_t *data = g_bytes_get_data(event, NULL);
 +
-+        if (data[0] == id && (id != 0x0c || data[3] == macid)) {
++        if (data[0] == id && (id != 0x0c || data[3] == macid) &&
++            (id != 9 || data[2] == macid)) {
 +            g_queue_delete_link(&s->fw_events, it);
 +            g_bytes_unref(event);
 +            break;
@@ -551,7 +637,8 @@ index 0000000000..aa551fc33f
 +static void rtw_event(Rtw88 *s, const uint8_t *data, size_t len)
 +{
 +    if (data[0] != 0x0b || s->fw_events.length >= 128) {
-+        rtw_drop_event(s, data[0], data[3]);
++        /* BT status and TDMA acknowledgements share C2H 9. */
++        rtw_drop_event(s, data[0], data[0] == 9 ? data[2] : data[3]);
 +    }
 +    if (s->fw_events.length || !rtw_rx(s, data, len, 0, 0)) {
 +        g_queue_push_tail(&s->fw_events, g_bytes_new(data, len));
@@ -629,6 +716,41 @@ index 0000000000..aa551fc33f
 +    /* coex.c consumes seven BT info bytes and eight MP response bytes. */
 +    s->bt_flags = rtw_bt_flags(s);
 +    switch (cmd[0]) {
++    case 0x60: {
++        /* coex.c expects COEX_BTINFO_SRC_H2C60 and five TDMA bytes. */
++        uint8_t ack[9] = { 9, 0, 5 };
++
++        memcpy(s->tdma, cmd + 1, 3);
++        memcpy(s->tdma + 3, cmd + 0x20, 2);
++        memcpy(ack + 3, s->tdma, sizeof(s->tdma));
++        rtw_event(s, ack, sizeof(ack));
++        break;
++    }
++    case 0x62:
++        s->bt_power = cmd[1];
++        break;
++    case 0x63:
++        s->bt_ignore = cmd[1] & 1;
++        break;
++    case 0x66:
++        s->coex_channel = ldl_le_p(cmd) >> 8;
++        break;
++    case 0x69:
++        /* Capture firmware policy without imposing an implicit speed cap. */
++        switch (cmd[1]) {
++        case 0x0b:
++            s->tdma_slot = cmd[2];
++            break;
++        case 0x0c:
++            s->slot_extend = !cmd[2];
++            break;
++        case 0x0d:
++        case 0x07:
++            s->toggle[cmd[1] == 7] = cmd[3] |
++                (ldl_le_p(cmd + 0x20) << 8);
++            break;
++        }
++        break;
 +    case 0x61:
 +        s->bt_queried = true;
 +        if (s->bt_flags) {
@@ -816,6 +938,15 @@ index 0000000000..aa551fc33f
 +    qdict_put_int(d, "remote-wake", s->remote_wake);
 +    qdict_put_int(d, "wake-reason", s->regs[0x1c7]);
 +    qdict_put_int(d, "bt-flags", s->bt_flags);
++    qdict_put_int(d, "tdma", ldl_le_p(s->tdma) | (uint64_t)s->tdma[4] << 32);
++    qdict_put_int(d, "tdma-slot", s->tdma_slot);
++    qdict_put_int(d, "slot-extend", s->slot_extend);
++    qdict_put_int(d, "bt-power", s->bt_power);
++    qdict_put_int(d, "bt-ignore", s->bt_ignore);
++    qdict_put_int(d, "bt-lna", s->bt_lna);
++    qdict_put_int(d, "coex-channel", s->coex_channel);
++    qdict_put_int(d, "toggle-a", s->toggle[0]);
++    qdict_put_int(d, "toggle-b", s->toggle[1]);
 +    qdict_put_int(d, "effective-rate", coex_busy(s) ? s->profile[3] : 0);
 +    qdict_put_int(d, "rx-drops", s->drops[0]);
 +    qdict_put_int(d, "tx-drops", s->drops[1]);
@@ -1223,7 +1354,7 @@ index 0000000000..aa551fc33f
 +/* One private Linux abstract socket per member, no shared host interfaces. */
 +static void peer_send(Rtw88 *s, const uint8_t *frame, size_t length)
 +{
-+    uint8_t pkt[2401];
++    uint8_t pkt[1 + RTW_MAX_MPDU];
 +    if (s->peers.peer_fd < 0 || length < 24 || length > sizeof(pkt) - 1 ||
 +        !s->channel) {
 +        return;
@@ -1242,7 +1373,7 @@ index 0000000000..aa551fc33f
 +static void peer_read(void *opaque)
 +{
 +    Rtw88 *s = opaque;
-+    uint8_t pkt[2405] = { 0 };
++    uint8_t pkt[1 + RTW_MAX_MPDU + 4] = { 0 };
 +    ssize_t len = group_read(&s->peers, pkt, sizeof(pkt) - 4);
 +    if (len < 25 || !valid_channel(pkt[0]) ||
 +        (single_band(s) && pkt[0] > 14) || s->regs[0x100] == 0xea) {
@@ -1524,10 +1655,22 @@ index 0000000000..aa551fc33f
 +    return len;
 +}
 +
++static bool rtw_can_wake(NetClientState *nc)
++{
++    Rtw88 *s = qemu_get_nic_opaque(nc);
++
++    /*
++     * QEMU normally stops network delivery in S3. Only opt in for an
++     * armed receive filter. Manually triggered events use a separate path.
++     */
++    return s->wake_rx && rtw_asleep(s) && (s->wow & (BIT(1) | BIT(2)));
++}
++
 +static NetClientInfo rtw_net = {
 +    .type = NET_CLIENT_DRIVER_NIC,
 +    .size = sizeof(NICState),
 +    .receive = rtw_receive,
++    .can_wake = rtw_can_wake,
 +};
 +
 +static void rtw_auth_close(Rtw88 *s)
@@ -1889,7 +2032,7 @@ index 0000000000..aa551fc33f
 +        dma_addr_t base = rtw_dma32(r + bases[q]);
 +        dma_addr_t cursor = s->txptr[q] ? s->txptr[q] : base;
 +        for (int i = 0; cursor && i < 256; i++) {
-+            uint8_t bd[64], frame[2400];
++            uint8_t bd[64], frame[RTW_MAX_MPDU];
 +            unsigned len;
 +
 +            if (pci_dma_read(pci, cursor, bd, sizeof(bd)) != MEMTX_OK ||
@@ -1928,7 +2071,7 @@ index 0000000000..aa551fc33f
 +    unsigned end = lduw_le_p(idx);
 +    unsigned pos = lduw_le_p(idx + 2);
 +    dma_addr_t base = rtw_dma32(r + regs[q]);
-+    uint8_t bd[16], desc[32], frame[2400];
++    uint8_t bd[16], desc[32], frame[RTW_MAX_MPDU];
 +
 +    if (!base || pos >= count || end >= count) {
 +        return;
@@ -2146,6 +2289,10 @@ index 0000000000..aa551fc33f
 +        rtw_h2c(s);
 +    }
 +    if (addr >= 0x1d0 && addr <= 0x1dc && !(addr & 3)) {
++        /* Disarming either WoW command ends the USB resume window. */
++        if (s->usb && size == 4 && (val & 0xfe) == 0x80 && !(val & BIT(8))) {
++            RTW_USB(s->usb)->resuming = false;
++        }
 +        if (size == 4 && (val & 0xff) == 0x80) {
 +            s->wow = val >> 8;
 +            if (s->wow & 1) {
@@ -2156,8 +2303,9 @@ index 0000000000..aa551fc33f
 +            }
 +        } else if (size == 4 && (val & 0xff) == 0x81) {
 +            s->remote_wake = val >> 8;
-+        } else if (size == 4 && ((val & 0xff) == 0x61 || (val & 0xff) == 0x67 ||
-+                          (val & 0xff) == 0x73)) {
++        } else if (size == 4 && (((val & 0xff) >= 0x60 &&
++                                 (val & 0xff) <= 0x69) ||
++                                (val & 0xff) == 0x73)) {
 +            rtw_coex_cmd(s, r + addr);
 +        } else if (size == 4 && s->id == 0xc822 && (val & 0xff) == 0x6d) {
 +            /* rtw8822c_rfk_handshake waits on both start and finish. */
@@ -2207,12 +2355,28 @@ index 0000000000..aa551fc33f
 +        r[0x3f2] = 0;
 +    }
 +    r[0x3f8] &= ~0x20;
-+    if (s->id == 0x8812 && addr <= 0x983 && addr + size > 0x983) {
-+        /* RTL8812A waits for IQK completion on both RF paths. */
-+        if (r[0x983] == 0xfa || r[0x983] == 0xf8) {
-+            for (unsigned i = 0xd01; i <= 0xd41; i += 0x40) {
-+                r[i] = deposit32(r[i], 2, 1, r[0x983] == 0xf8);
++    if (s->id == 0x8812 || s->id == 0x8821) {
++        /* REG_IQK_COM64 completes path A and, on 8812A, path B. */
++        if (addr <= 0x983 && addr + size > 0x983 &&
++            (r[0x983] == 0xfa || r[0x983] == 0xf8)) {
++            for (int path = 0; path < (s->id == 0x8812 ? 2 : 1); path++) {
++                uint8_t *end = r + 0xd00 + path * 0x40;
++
++                stl_le_p(end, deposit32(ldl_le_p(end), 10, 1,
++                                        r[0x983] == 0xf8));
 +            }
++        }
++        /*
++         * rtw8812a and rtw8821a select TX X/Y (2/4) and RX X/Y (6/8)
++         * via REG_RFECTL. Model a balanced path with unity X and zero Y.
++         */
++        if ((addr == 0xcb8 || (addr == 0xeb8 && s->id == 0x8812)) &&
++            size == 4 && (val == 0x02000000 || val == 0x04000000 ||
++                          val == 0x06000000 || val == 0x08000000)) {
++            uint8_t *end = r + (addr == 0xcb8 ? 0xd00 : 0xd40);
++
++            stl_le_p(end, deposit32(ldl_le_p(end), 16, 11,
++                                    val & BIT(25) ? 0x200 : 0));
 +        }
 +    }
 +    if (single_band(s) && addr <= 0xe4b && addr + size > 0xe4b) {
@@ -2279,6 +2443,29 @@ index 0000000000..aa551fc33f
 +    if (s->id != 0xc822 && size == 4 && (addr == 0xc90 || addr == 0xe90)) {
 +        unsigned base = addr == 0xc90 ? 0x2800 : 0x2c00;
 +        stl_le_p(r + base + ((val >> 20) & 255) * 4, val & 0xfffff);
++    }
++    /* The RF data bits are read-only. Keep trigger and control bits. */
++    if (s->id == 0xc822 && (addr == 0x3d08 || addr == 0x4d08)) {
++        r[addr] = deposit32(r[addr], 1, 6, RTW_THERMAL_REF);
++    } else if (s->id == 0x8812 || s->id == 0x8821) {
++        /* rtw88xxa_phy_read_rf selects the PI or SI readback window. */
++        if (addr == 0x8b0) {
++            uint32_t sample = r[addr] == 0x42 ? RTW_THERMAL_REF << 10 : 0;
++
++            stl_le_p(r + 0xd04, sample);
++            stl_le_p(r + 0xd08, sample);
++        }
++    } else if (single_band(s)) {
++        /* rtw_phy_read_rf_sipi latches the address on the rising edge. */
++        if (addr <= 0x827 && addr + size > 0x827 && (r[0x827] & 0x80)) {
++            uint32_t reg = extract32(ldl_le_p(r + 0x824), 23, 8);
++            uint32_t sample = reg == 0x42 ? RTW_THERMAL_REF << 10 : 0;
++
++            stl_le_p(r + 0x8a0, sample);
++            stl_le_p(r + 0x8b8, sample);
++        }
++    } else if (s->id != 0xc822 && (addr == 0xc90 || addr == 0x2908)) {
++        r[0x2909] = deposit32(r[0x2909], 2, 6, RTW_THERMAL_REF);
 +    }
 +    r[0x1e3] &= ~0xc0;
 +    r[0x7c3] |= 0x20;
@@ -2379,6 +2566,12 @@ index 0000000000..aa551fc33f
 +    }
 +    qemu_macaddr_default_if_unset(&s->conf.macaddr);
 +    memset(map, 0xff, sizeof(map));
++    /* An erased meter disables rtw88 transmit power tracking. */
++    if (s->id == 0xc822) {
++        map[0xd0] = map[0xd1] = RTW_THERMAL_REF;
++    } else {
++        map[0xba] = RTW_THERMAL_REF;
++    }
 +    map[0xca] = s->id == 0xb822 ? 3 : 0;
 +    map[8] = map[0xe] = 0;
 +    map[0xc1] = s->bt_peer ? 0x20 : 0;
@@ -2472,6 +2665,7 @@ index 0000000000..aa551fc33f
 +
 +static const Property rtw_props[] = {
 +    DEFINE_PROP_STRING("chip", RtwPCI, radio.chip),
++    DEFINE_PROP_BOOL("wake-rx", RtwPCI, radio.wake_rx, false),
 +    DEFINE_PROP_STRING("bt-peer", RtwPCI, radio.bt_peer),
 +    DEFINE_PROP_STRING("group", RtwPCI, radio.peers.group),
 +    DEFINE_NIC_PROPERTIES(RtwPCI, radio.conf),
@@ -2663,9 +2857,15 @@ index 0000000000..aa551fc33f
 +        if (!s->chip || !strcmp(s->chip, models[i].name)) {
 +            s->id = models[i].id;
 +            s->usb = dev;
++            u->high = usb_high;
++            u->config = usb_high.confs[0];
++            u->high.confs = &u->config;
++            if (s->wake_rx && s->id == 0xc822) {
++                u->config.bmAttributes |= USB_CFG_ATT_WAKEUP;
++            }
 +            u->desc = (USBDesc) {
 +                .id = { 0xbda, models[i].pid, 0x200, 1, 2, 3 },
-+                .high = &usb_high, .str = usb_str,
++                .high = &u->high, .str = usb_str,
 +            };
 +            dev->usb_desc = &u->desc;
 +            usb_desc_create_serial(dev);
@@ -2681,8 +2881,27 @@ index 0000000000..aa551fc33f
 +    error_setg(errp, "Unknown RTW88 USB chipset %s", s->chip);
 +}
 +
++static void rtw_usb_reset_hold(Object *obj, ResetType type)
++{
++    RtwUSB *u = RTW_USB(obj);
++
++    u->resuming = type == RESET_TYPE_WAKEUP &&
++                  (u->radio.wow & u->radio.remote_wake & 1);
++}
++
 +static void rtw_usb_reset(USBDevice *dev)
 +{
++    RtwUSB *u = RTW_USB(dev);
++
++    /*
++     * An armed radio stays powered while xHCI restores
++     * the USB port. Keep association and wake reason until wow.c resumes.
++     * Manual wake works even when wake-rx blocks network input.
++     * Ordinary bus resets still reset the radio.
++     */
++    if (u->resuming && (u->radio.wow & u->radio.remote_wake & 1)) {
++        return;
++    }
 +    rtw_reset(DEVICE(dev));
 +}
 +
@@ -2693,6 +2912,7 @@ index 0000000000..aa551fc33f
 +
 +static const Property usb_props[] = {
 +    DEFINE_PROP_STRING("chip", RtwUSB, radio.chip),
++    DEFINE_PROP_BOOL("wake-rx", RtwUSB, radio.wake_rx, false),
 +    DEFINE_PROP_STRING("bt-peer", RtwUSB, radio.bt_peer),
 +    DEFINE_PROP_STRING("group", RtwUSB, radio.peers.group),
 +    DEFINE_NIC_PROPERTIES(RtwUSB, radio.conf),
@@ -2721,6 +2941,7 @@ index 0000000000..aa551fc33f
 +    uc->realize = rtw_usb_realize;
 +    uc->unrealize = rtw_usb_unrealize;
 +    uc->handle_reset = rtw_usb_reset;
++    RESETTABLE_CLASS(klass)->phases.hold = rtw_usb_reset_hold;
 +    uc->handle_data = rtw_usb_data;
 +    uc->handle_control = rtw_usb_control;
 +    uc->handle_attach = usb_desc_attach;
@@ -2990,6 +3211,7 @@ index 0000000000..aa551fc33f
 +
 +static const Property sd_props[] = {
 +    DEFINE_PROP_STRING("chip", RtwSD, radio.chip),
++    DEFINE_PROP_BOOL("wake-rx", RtwSD, radio.wake_rx, false),
 +    DEFINE_PROP_STRING("bt-peer", RtwSD, radio.bt_peer),
 +    DEFINE_PROP_STRING("group", RtwSD, radio.peers.group),
 +    DEFINE_NIC_PROPERTIES(RtwSD, radio.conf),
@@ -5020,6 +5242,51 @@ index d12f24955a..ed0d8d7d9e 100644
  void sdbus_set_readonly(SDBus *sd, bool inserted);
  
  #endif /* HW_SD_H */
+diff --git a/include/hw/southbridge/ich9.h b/include/hw/southbridge/ich9.h
+index 2c35dd0484..b81350777c 100644
+--- a/include/hw/southbridge/ich9.h
++++ b/include/hw/southbridge/ich9.h
+@@ -22,6 +22,11 @@ struct ICH9LPCState {
+     /* ICH9 LPC PCI to ISA bridge */
+     PCIDevice d;
+ 
++    /* Transient snapshot between S3 reset enter and exit. */
++    bool keep_s3_pmbase;
++    uint32_t s3_pmbase;
++    uint8_t s3_acpi_ctrl;
++
+     /* (pci device, intx) -> pirq
+      * In real chipset case, the unused slots are never used
+      * as ICH9 supports only D25-D31 irq routing.
+diff --git a/include/net/net.h b/include/net/net.h
+index 9edfacf827..5b5a97d087 100644
+--- a/include/net/net.h
++++ b/include/net/net.h
+@@ -89,6 +89,8 @@ typedef struct NetClientInfo {
+     NetReceive *receive;
+     NetReceiveIOV *receive_iov;
+     NetCanReceive *can_receive;
++    /* Only devices with an armed wake filter may receive during S3. */
++    NetCanReceive *can_wake;
+     NetStart *start;
+     NetLoad *load;
+     NetStop *stop;
+diff --git a/net/net.c b/net/net.c
+index 5977fe4cfb..687719f6ed 100644
+--- a/net/net.c
++++ b/net/net.c
+@@ -633,7 +633,10 @@ int qemu_can_send_packet(NetClientState *sender)
+ {
+     int vm_running = runstate_is_running();
+ 
+-    if (!vm_running) {
++    if (!vm_running &&
++        (!runstate_check(RUN_STATE_SUSPENDED) || !sender->peer ||
++         !sender->peer->info->can_wake ||
++         !sender->peer->info->can_wake(sender->peer))) {
+         return 0;
+     }
+ 
 diff --git a/tests/functional/x86_64/meson.build b/tests/functional/x86_64/meson.build
 index 1ed10ad6c2..07e86d85ca 100644
 --- a/tests/functional/x86_64/meson.build
@@ -5034,10 +5301,10 @@ index 1ed10ad6c2..07e86d85ca 100644
  ]
 diff --git a/tests/functional/x86_64/rtw88_bt_guest.py b/tests/functional/x86_64/rtw88_bt_guest.py
 new file mode 100644
-index 0000000000..0d88c669e2
+index 0000000000..75cc8418b1
 --- /dev/null
 +++ b/tests/functional/x86_64/rtw88_bt_guest.py
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,312 @@
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +"""Run as root in an isolated Linux guest with two powered-down radios.
 +
@@ -5046,6 +5313,7 @@ index 0000000000..0d88c669e2
 +"""
 +
 +import ctypes
++import os
 +import select
 +import socket
 +import struct
@@ -5192,6 +5460,81 @@ index 0000000000..0d88c669e2
 +    return packet[3:]
 +
 +
++def classic_service(s, handle, name):
++    def send(cid, data):
++        s.send(struct.pack("<BHHHH", 2, handle, len(data) + 4,
++                           len(data), cid) + data)
++
++    def receive(cid):
++        while True:
++            packet = s.recv(1024)
++            if packet[0] == 2:
++                break
++        link, size, length, channel = struct.unpack_from("<HHHH", packet, 1)
++        assert link & 0xfff == handle and channel == cid
++        assert length == len(packet) - 9 and size == length + 4
++        return packet[9:]
++
++    channels = [1, {2: 3, 3: 17, 4: 17, 5: 25}[handle]]
++    if handle in (3, 4) and os.getenv("RTW_HID_TEST"):
++        channels.append(19)
++    if handle == 5:
++        channels.append(25)
++    for offset, psm in enumerate(channels):
++        local = 80 + offset
++        send(1, struct.pack("<BBHHH", 2, 1, 4, psm, local))
++        reply = receive(1)
++        assert reply[:4] == bytes.fromhex("03010800") and not any(reply[8:])
++        remote = int.from_bytes(reply[4:6], "little")
++        request = receive(1)
++        assert request[0] == 4
++        send(1, struct.pack("<BBHHHH", 5, request[1], 6, remote, 0, 0))
++        send(1, struct.pack("<BBHHH", 4, 2, 4, remote, 0))
++        assert receive(1) == struct.pack("<BBHHHH", 5, 2, 6, local, 0, 0)
++        if psm == 1:
++            query = "060001000f3503191002ffff35050a0000ffff00"
++            send(remote, bytes.fromhex(query))
++            record = receive(local)
++            assert record[0] == 7 and name in record, record.hex()
++        elif psm == 3:
++            send(remote, bytes.fromhex("033f011c"))
++            assert receive(local)[:3] == bytes.fromhex("037301")
++            send(remote, bytes.fromhex("0bef0752545700"))
++            assert receive(local)[3:-1] == b"RTW"
++        elif psm == 17:
++            send(remote, bytes([0x71]))
++            assert receive(local) == bytes(1)
++        elif psm == 19:
++            print("HID ready", handle, flush=True)
++            if handle == 3:
++                assert receive(local) == bytes.fromhex("a10000040000000000")
++                assert receive(local) == bytes.fromhex("a10000000000000000")
++            else:
++                assert receive(local) == bytes.fromhex("a1000a00")
++        elif offset == 1:
++            send(remote, bytes.fromhex("0001"))
++            assert receive(local) == bytes.fromhex("02010408")
++            send(remote, bytes.fromhex("100204"))
++            assert receive(local)[:6] == bytes.fromhex("120201000706")
++            send(remote, bytes.fromhex("2003040801000706000021150235"))
++            assert receive(local) == bytes.fromhex("2203")
++            send(remote, bytes.fromhex("300604"))
++            assert receive(local) == bytes.fromhex("3206")
++            signalling = remote
++            control = local
++        else:
++            send(signalling, bytes.fromhex("400704"))
++            assert receive(control) == bytes.fromhex("4207")
++            # A synthetic RTP header and sentinel bytes test accounting.
++            frame = bytes([0x80, 0x60]) + bytes(11) + b"test"
++            send(remote, frame)
++            send(signalling, bytes.fromhex("500904"))
++            assert receive(control) == bytes.fromhex("5209")
++            send(remote, frame)
++            send(signalling, bytes.fromhex("600804"))
++            assert receive(control) == bytes.fromhex("6208")
++
++
 +def classic_peers(s):
 +    names = [b"RTW Serial", b"RTW Keyboard", b"RTW Mouse", b"RTW Headphones"]
 +    cmd(s, 0x0401, "338b9e0400")
@@ -5209,6 +5552,7 @@ index 0000000000..0d88c669e2
 +        handle = link[1:3].hex()
 +        cmd(s, 0x041B, handle)
 +        assert expect_event(s, 11)[:3] == link[:3]
++        classic_service(s, int.from_bytes(link[1:3], "little"), name)
 +        cmd(s, 0x0406, handle + "13")
 +        assert expect_event(s, 5)[:3] == link[:3]
 +        cmd(s, 0x041B, handle, 2)
@@ -5275,22 +5619,116 @@ index 0000000000..0d88c669e2
 +print("PASS")
 diff --git a/tests/functional/x86_64/test_rtw88.py b/tests/functional/x86_64/test_rtw88.py
 new file mode 100755
-index 0000000000..b9089a8ef3
+index 0000000000..419ca0c2f2
 --- /dev/null
 +++ b/tests/functional/x86_64/test_rtw88.py
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,670 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +"""Check mixed RTW88 transports, runtime RSSI and reset semantics."""
 +
 +import binascii
 +import json
++import os
++import socket
++import sys
++import time
++import unittest
 +
 +from qemu.machine import QEMUQtestMachine
 +from qemu_test import QemuSystemTest
 +
 +
 +class WirelessTest(QemuSystemTest):
++    def test_wake_pmbase(self):
++        for keep in (False, True):
++            with QEMUQtestMachine(self.qemu_bin) as vm:
++                vm.add_args('-machine', 'q35', '-nodefaults', '-S')
++                if keep:
++                    vm.add_args('-global', 'ICH9-LPC.x-s3-keep-pmbase=on')
++                vm.launch()
++
++                def base():
++                    vm.qtest('outl 0xcf8 0x8000f840')
++                    return int(vm.qtest('inl 0xcfc').split()[1], 0)
++
++                self.assertEqual(base(), 1)
++                vm.qtest('outl 0xcfc 0x701')
++                vm.qtest('outl 0xcf8 0x8000f844')
++                vm.qtest('outb 0xcfc 0x80')
++                vm.qtest('outw 0x704 0x2401')
++                vm.event_wait('SUSPEND', timeout=3)
++                vm.cmd('system_wakeup')
++                vm.event_wait('WAKEUP', timeout=3)
++                self.assertEqual(base(), 0x701 if keep else 1)
++                vm.cmd('system_reset')
++                vm.event_wait('RESET', timeout=3)
++                self.assertEqual(base(), 1)
++
++    @unittest.skipUnless(sys.platform == 'linux', 'Linux abstract sockets')
++    def test_group_mpdu(self):
++        group = f'frame{os.getpid()}'
++        prefix = f'\0rtw88-wifi-{os.geteuid()}-{group}-'
++        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as peer, \
++                QEMUQtestMachine(self.qemu_bin) as vm:
++            peer.bind(prefix + '1')
++            vm.add_args('-machine', 'q35', '-nodefaults', '-S', '-device',
++                        f'rtw88-pcie,chip=8822ce,addr=4,group={group}')
++            vm.launch()
++            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                vm.qtest(f'outl 0xcfc {value}')
++            for i in range(4):
++                vm.qtest(f'writel {0x20000 + i * 8} 12288')
++                vm.qtest(f'writel {0x20004 + i * 8} {0x30000 + i * 12288}')
++            vm.qtest('writel 0xe0000338 0x20000')
++            vm.qtest('writew 0xe0000382 4')
++            vm.qtest('writeb 0xe0000100 255')
++            vm.qtest('writel 0xe0000c90 0x1800030')
++            # The group prefix carries the channel, not part of the MPDU.
++            for length in (11455, 11454, 3000):
++                frame = bytes([48, 0x88]) + bytes(length - 2) + b'Z'
++                peer.sendto(frame, prefix + '0')
++            for _ in range(100):
++                if int(vm.qtest('readw 0xe00003b6').split()[1], 0) == 2:
++                    break
++                time.sleep(.01)
++            for base, size in [(0x30000, 11454), (0x33000, 3000)]:
++                header = int(vm.qtest(f'readl {base}').split()[1], 0)
++                self.assertEqual(header & 0x3fff, size)
++                end = vm.qtest(f'readb {base + 56 + size - 1}')
++                self.assertEqual(int(end.split()[1], 0), ord('Z'))
++
++    def test_thermal_meter(self):
++        for chip in ('8723de', '8812ae', '8821ae', '8814ae',
++                     '8821ce', '8822be', '8822ce'):
++            with self.subTest(chip=chip), QEMUQtestMachine(self.qemu_bin) as vm:
++                vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                            '-device', f'rtw88-pcie,chip={chip},addr=4')
++                vm.launch()
++                for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                    vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                    vm.qtest(f'outl 0xcfc {value}')
++                shift = 10
++                if chip == '8723de':
++                    vm.qtest('writel 0xe0000824 0xa1000000')
++                    regs = (0x8a0, 0x8b8)
++                elif chip in ('8812ae', '8821ae'):
++                    vm.qtest('writel 0xe00008b0 0x42')
++                    regs = (0xd04, 0xd08)
++                elif chip == '8822ce':
++                    shift = 1
++                    regs = (0x3d08, 0x4d08)
++                    for reg in regs:
++                        vm.qtest(f'writel {0xe0000000 + reg} 0x80000')
++                else:
++                    vm.qtest('writel 0xe0000c90 0x4280000')
++                    regs = (0x2908,)
++                for reg in regs:
++                    result = vm.qtest(f'readl {0xe0000000 + reg}')
++                    self.assertEqual(int(result.split()[1], 0) >> shift & 63,
++                                     32)
++
 +    def test_local_calibration(self):
 +        for chip in ('8812ae', '8821ae', '8814ae'):
 +            with self.subTest(chip=chip), QEMUQtestMachine(self.qemu_bin) as vm:
@@ -5307,13 +5745,25 @@ index 0000000000..b9089a8ef3
 +                else:
 +                    result = vm.qtest('readw 0xe000041a')
 +                    self.assertEqual(int(result.split()[1], 0) & 0x30, 0x30)
-+                if chip == '8812ae':
++                if chip != '8814ae':
 +                    for trigger, ready in [(0xfa, 0), (0xf8, 0x400)]:
 +                        vm.qtest(f'writel 0xe0000980 {trigger << 24}')
 +                        for reg in (0xd00, 0xd40):
++                            dual = chip == '8812ae'
++                            expected = ready if reg == 0xd00 or dual else 0
 +                            result = vm.qtest(f'readl {0xe0000000 + reg}')
 +                            self.assertEqual(int(result.split()[1], 0) & 0x400,
-+                                             ready)
++                                             expected)
++                    for ctl, end in [(0xcb8, 0xd00), (0xeb8, 0xd40)]:
++                        active = ctl == 0xcb8 or chip == '8812ae'
++                        for sel in (2, 4, 6, 8):
++                            vm.qtest(f'writel {0xe0000000 + ctl} {sel << 24}')
++                            result = vm.qtest(f'readl {0xe0000000 + end}')
++                            value = int(result.split()[1], 0)
++                            x = active and sel in (2, 6)
++                            self.assertEqual((value >> 16) & 0x7ff,
++                                             0x200 if x else 0)
++                            self.assertEqual(bool(value & 0x400), active)
 +
 +    def test_iqk_completion(self):
 +        for chip in ('8821ce', '8822be', '8822ce'):
@@ -5363,6 +5813,30 @@ index 0000000000..b9089a8ef3
 +            for addr, value in [(0x11018, 12), (0x1101a, 8), (0x1101b, 7)]:
 +                result = vm.qtest(f'readb {addr}')
 +                self.assertEqual(int(result.split()[1], 0), value)
++
++    def test_coex_mailbox(self):
++        with QEMUQtestMachine(self.qemu_bin) as vm:
++            vm.add_args('-machine', 'q35', '-nodefaults', '-S',
++                        '-device', 'rtw88-pcie,id=wlan0,chip=8822ce,addr=4')
++            vm.launch()
++            for reg, value in [(0x18, 0xe0000000), (4, 6)]:
++                vm.qtest(f'outl 0xcf8 {0x80002000 + reg}')
++                vm.qtest(f'outl 0xcfc {value}')
++            # Firmware commands span the main and extended mailbox.
++            for low, high in [(0x03206160, 0x1111), (0xc10b69, 0),
++                              (0x03020166, 0), (0x462, 0), (0x163, 0),
++                              (0x11000d69, 0x443322)]:
++                vm.qtest(f'writel 0xe00001f0 {high}')
++                vm.qtest(f'writel 0xe00001d0 {low}')
++            state = json.loads(vm.cmd('qom-get',
++                                      path='/machine/peripheral/wlan0',
++                                      property='radio-profile'))
++            self.assertEqual(state['tdma'], 0x1111032061)
++            self.assertEqual(state['tdma-slot'], 0xc1)
++            self.assertEqual(state['toggle-a'], 0x44332211)
++            self.assertEqual(state['coex-channel'], 0x030201)
++            self.assertEqual(state['bt-power'], 4)
++            self.assertEqual(state['bt-ignore'], 1)
 +
 +    def test_scan_channels(self):
 +        with QEMUQtestMachine(self.qemu_bin) as vm:
