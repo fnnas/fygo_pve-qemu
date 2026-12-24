@@ -1,7 +1,7 @@
 Description: Simulate RTW88 wireless adapters and Bluetooth companions
 Origin: vendor, QEMU v11.0.3_hw/rtw88
 X-QEMU-Base-Commit: 8d791ea6f402c133008f4c0190aba529afc8cf95
-X-QEMU-Commit: 984a93f03991a5d5cdc86aa4391268964b8d2162
+X-QEMU-Commit: ad911a88dca3c9f850ca4d8e98a0afb2cf6bf8b9
 Forwarded: not-needed
 
 diff --git a/contrib/rtw88/Makefile b/contrib/rtw88/Makefile
@@ -169,10 +169,10 @@ index 3102587469..789b898c80 100644
  system_ss.add(when: 'CONFIG_PCNET_PCI', if_true: files('pcnet-pci.c'))
 diff --git a/hw/net/rtw88.c b/hw/net/rtw88.c
 new file mode 100644
-index 0000000000..c333e9a885
+index 0000000000..52ec438c66
 --- /dev/null
 +++ b/hw/net/rtw88.c
-@@ -0,0 +1,2040 @@
+@@ -0,0 +1,2068 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Realtek RTW88 simulated radios. Register and transport behavior follows
@@ -478,8 +478,9 @@ index 0000000000..c333e9a885
 +        g_autofree char *mode = g_ascii_strup(security_names[i % 6], -1);
 +
 +        ap->security = i % 6;
-+        pstrcpy(ap->password, sizeof(ap->password),
-+                RTW_DEFAULT_PASSWORD);
++        if (ap->security != OPEN_AP) {
++            pstrcpy(ap->password, sizeof(ap->password), RTW_DEFAULT_PASSWORD);
++        }
 +        ap->channel = channels[i];
 +        ap->signal = -30 - 5 * i;
 +        ap->mac[0] = 2;
@@ -490,9 +491,19 @@ index 0000000000..c333e9a885
 +    }
 +}
 +
-+static char *get_air(Object *obj, Error **errp)
++static bool wep_key_matches(Rtw88 *s, AccessPoint *ap)
 +{
-+    Environment *air = &radio(obj)->air;
++    unsigned keylen = strlen(ap->password);
++    uint16_t ctrl = lduw_le_p(s->cam[0]);
++
++    return (ctrl & 0x8000) && ((ctrl >> 2) & 7) == (keylen == 5 ? 1 : 5) &&
++           !memcmp(s->cam[0] + 8, ap->password, keylen);
++}
++
++static char *air_json(Object *obj, bool runtime)
++{
++    Rtw88 *s = radio(obj);
++    Environment *air = &s->air;
 +    g_autoptr(QList) list = qlist_new();
 +
 +    for (unsigned i = 0; i < air->count; i++) {
@@ -506,9 +517,29 @@ index 0000000000..c333e9a885
 +        qdict_put_int(d, "rssi", ap->signal);
 +        qdict_put_str(d, "security", security_names[ap->security]);
 +        qdict_put_bool(d, "hidden", ap->hidden);
++        if (runtime) {
++            bool connected = !memcmp(s->bssid, ap->mac, 6) &&
++                             (ap->security == OPEN_AP || s->authorized) &&
++                             (ap->security != WEP_AP || wep_key_matches(s, ap));
++
++            qdict_put_bool(d, "connected", connected);
++            if (ap->security != OPEN_AP) {
++                qdict_put_str(d, "password", ap->password);
++            }
++        }
 +        qlist_append(list, d);
 +    }
 +    return g_string_free(qobject_to_json(QOBJECT(list)), false);
++}
++
++static char *get_air(Object *obj, Error **errp)
++{
++    return air_json(obj, false);
++}
++
++static char *get_air_status(Object *obj, Error **errp)
++{
++    return air_json(obj, true);
 +}
 +
 +static bool valid_channel(int64_t ch)
@@ -1127,14 +1158,8 @@ index 0000000000..c333e9a885
 +            rtw_auth_send(s, 2, frame + off + 8, len - off - 8);
 +            return;
 +        }
-+        if (ap->security == WEP_AP) {
-+            unsigned keylen = strlen(ap->password);
-+            uint16_t ctrl = lduw_le_p(s->cam[0]);
-+            if (!(ctrl & 0x8000) ||
-+                ((ctrl >> 2) & 7) != (keylen == 5 ? 1 : 5) ||
-+                memcmp(s->cam[0] + 8, ap->password, keylen)) {
-+                return;
-+            }
++        if (ap->security == WEP_AP && !wep_key_matches(s, ap)) {
++            return;
 +        }
 +        if (!s->authorized || !(frame[1] & 0x40)) {
 +            return;
@@ -1676,6 +1701,7 @@ index 0000000000..c333e9a885
 +    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
 +    DeviceClass *dc = DEVICE_CLASS(klass);
 +    object_class_property_add_str(klass, "air", get_air, set_air);
++    object_class_property_add_str(klass, "air-status", get_air_status, NULL);
 +    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
 +    pc->vendor_id = 0x10ec;
 +    pc->device_id = 0xc822;
@@ -1885,6 +1911,7 @@ index 0000000000..c333e9a885
 +    DeviceClass *dc = DEVICE_CLASS(klass);
 +
 +    object_class_property_add_str(klass, "air", get_air, set_air);
++    object_class_property_add_str(klass, "air-status", get_air_status, NULL);
 +    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
 +    uc->product_desc = "RTW88 Wireless Adapter";
 +    uc->realize = rtw_usb_realize;
@@ -2168,6 +2195,7 @@ index 0000000000..c333e9a885
 +    SDCardClass *sc = SD_BUS_DEVICE_CLASS(klass);
 +
 +    object_class_property_add_str(klass, "air", get_air, set_air);
++    object_class_property_add_str(klass, "air-status", get_air_status, NULL);
 +    object_class_property_add_str(klass, "air-file", NULL, set_air_file);
 +    dc->bus_type = TYPE_SD_BUS;
 +    dc->realize = rtw_sd_realize;
@@ -4275,10 +4303,10 @@ index 0000000000..21104746fd
 +print("PASS")
 diff --git a/tests/functional/x86_64/test_rtw88.py b/tests/functional/x86_64/test_rtw88.py
 new file mode 100755
-index 0000000000..7ad5c29697
+index 0000000000..bdd8d1a204
 --- /dev/null
 +++ b/tests/functional/x86_64/test_rtw88.py
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,220 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +"""Check mixed RTW88 transports, runtime RSSI and reset semantics."""
@@ -4464,6 +4492,21 @@ index 0000000000..7ad5c29697
 +                                 value=json.dumps({**changed, key: value}))
 +            self.assertIn('error', result)
 +        original = read(radios[0])
++        for radio in radios:
++            saved = read(radio)
++            status = dict(radio, property='air-status')
++            for ap in read(status):
++                self.assertFalse(ap.pop('connected'))
++                if ap['security'] != 'open':
++                    self.assertEqual(ap.pop('password'), 'password12345')
++                self.assertIn(ap, read(radio))
++            custom = dict(original[0], security='wpa2', password='temporary')
++            self.vm.cmd('qom-set', value=json.dumps([custom]), **radio)
++            self.assertEqual(read(status), [dict(custom, connected=False)])
++            self.assertNotIn('password', read(radio)[0])
++            self.vm.cmd('qom-set', value='[]', **radio)
++            self.assertEqual(read(status), [])
++            self.vm.cmd('qom-set', value=json.dumps(saved), **radio)
 +        edited = read(radios[0])
 +        edited[0].update(ssid='测试', rssi=-100)
 +        self.vm.cmd('qom-set', value=json.dumps(edited), **radios[0])
