@@ -1,7 +1,7 @@
 Description: Simulate RTW88 wireless adapters and Bluetooth companions
 Origin: vendor, QEMU v11.0.3_hw/rtw88
 X-QEMU-Base-Commit: 8d791ea6f402c133008f4c0190aba529afc8cf95
-X-QEMU-Commit: 1893dd5a7e6f87c94983bfa74268801d8dd15ec8
+X-QEMU-Commit: 6b76513ab90bb1b25f90bb15601206539869ddba
 Forwarded: not-needed
 
 diff --git a/contrib/rtw88/Makefile b/contrib/rtw88/Makefile
@@ -3271,10 +3271,10 @@ index 009f3b795c..3d5c594724 100644
  }
 diff --git a/hw/usb/dev-rtw88-bt.c b/hw/usb/dev-rtw88-bt.c
 new file mode 100644
-index 0000000000..f395fc864d
+index 0000000000..5702449779
 --- /dev/null
 +++ b/hw/usb/dev-rtw88-bt.c
-@@ -0,0 +1,1529 @@
+@@ -0,0 +1,1584 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* USB and UART HCI companions for virtual RTW88 combo cards. */
 +#include "qemu/osdep.h"
@@ -3318,6 +3318,9 @@ index 0000000000..f395fc864d
 +    uint16_t air_tx, air_rx;
 +    bool changed, advertising, scanning, connected, random;
 +    bool active_scan, filter_duplicates;
++    bool filter_scan;
++    uint8_t accept[16][7]; /* LE address type and little-endian address */
++    unsigned accept_count;
 +    uint8_t seen[64][43];
 +    unsigned seen_count, seen_next;
 +    unsigned adv_ms;
@@ -3387,6 +3390,8 @@ index 0000000000..f395fc864d
 +    s->active_scan = s->filter_duplicates = s->changed = false;
 +    s->seen_count = s->seen_next = 0;
 +    s->random_addr = 0;
++    s->accept_count = 0;
++    s->filter_scan = false;
 +    s->adv_ms = 300;
 +    memset(s->notify, 0, sizeof(s->notify));
 +    memset(s->links, 0, sizeof(s->links));
@@ -3565,6 +3570,16 @@ index 0000000000..f395fc864d
 +    }
 +}
 +
++static int accept_index(RtwBT *s, const uint8_t *peer)
++{
++    for (unsigned i = 0; i < s->accept_count; i++) {
++        if (!memcmp(peer, s->accept[i], sizeof(s->accept[i]))) {
++            return i;
++        }
++    }
++    return -1;
++}
++
 +static void command(RtwBT *s, uint16_t op, const uint8_t *p, int len)
 +{
 +    uint8_t cc[255] = { 1, op, op >> 8, 0 };
@@ -3598,7 +3613,7 @@ index 0000000000..f395fc864d
 +        r[14] = 0xb8;
 +        r[15] = 2;
 +        r[25] = 0xf7;
-+        r[26] = 0x0f;
++        r[26] = 0x7f;
 +        n = 64;
 +        break;
 +    case 0x1003:
@@ -3653,9 +3668,10 @@ index 0000000000..f395fc864d
 +        uint8_t status[] = { 0, 1, 13, 32 };
 +        uint8_t done[] = { 1, 0, 1, 0, 0, 0, 1, 0, 0, 0x11, 0x88, 2,
 +                           24, 0, 0, 0, 0xf4, 1, 0 };
-+        if (len != 25 || s->connected) {
++        if (len != 25 || s->connected || p[4] > 1) {
 +            status[0] = 0x12;
-+        } else if (memcmp(done + 5, p + 5, 7)) {
++        } else if (p[4] ? accept_index(s, done + 5) < 0 :
++                   memcmp(done + 5, p + 5, 7)) {
 +            done[1] = 0x3e;
 +        } else {
 +            s->connected = true;
@@ -3715,9 +3731,45 @@ index 0000000000..f395fc864d
 +    case 0x0c44:
 +    case 0x0c55:
 +    case 0x2007:
-+    case 0x200f:
 +        n = 1;
 +        break;
++    case 0x200f:
++        cc[3] = len ? 0x12 : 0;
++        r[0] = ARRAY_SIZE(s->accept);
++        n = 1;
++        break;
++    case 0x2010:
++    case 0x2011:
++    case 0x2012: {
++        int index;
++
++        if (s->scanning && s->filter_scan) {
++            cc[3] = 0x0c;
++        } else if (op == 0x2010) {
++            if (len) {
++                cc[3] = 0x12;
++            } else {
++                s->accept_count = 0;
++            }
++        } else if (len != 7 || p[0] > 1) {
++            cc[3] = 0x12;
++        } else {
++            index = accept_index(s, p);
++            if (op == 0x2012 && index >= 0) {
++                s->accept_count--;
++                if (index != s->accept_count) {
++                    memcpy(s->accept[index], s->accept[s->accept_count], 7);
++                }
++            } else if (op == 0x2012 || index >= 0) {
++                cc[3] = 0x12;
++            } else if (s->accept_count == ARRAY_SIZE(s->accept)) {
++                cc[3] = 0x07;
++            } else {
++                memcpy(s->accept[s->accept_count++], p, 7);
++            }
++        }
++        break;
++    }
 +    case 0x201c:
 +        memset(r, 0xff, 5);
 +        n = 8;
@@ -3770,6 +3822,7 @@ index 0000000000..f395fc864d
 +            cc[3] = 0x12;
 +        } else {
 +            s->active_scan = *p;
++            s->filter_scan = p[6] & 1;
 +        }
 +        break;
 +    case 0x200c:
@@ -3790,7 +3843,6 @@ index 0000000000..f395fc864d
 +    case 0x0c6d:
 +    case 0x0c45:
 +    case 0x2001:
-+    case 0x2010:
 +        break;
 +    default:
 +        cc[3] = 1; /* unknown command */
@@ -3874,6 +3926,9 @@ index 0000000000..f395fc864d
 +static void scan_report(RtwBT *s, const uint8_t *report, unsigned n)
 +{
 +    s->air_rx++;
++    if (s->filter_scan && accept_index(s, report + 3) < 0) {
++        return;
++    }
 +    if (s->filter_duplicates) {
 +        for (unsigned i = 0; i < s->seen_count; i++) {
 +            if (!memcmp(s->seen[i], report, n - 1)) {
@@ -4979,10 +5034,10 @@ index 1ed10ad6c2..07e86d85ca 100644
  ]
 diff --git a/tests/functional/x86_64/rtw88_bt_guest.py b/tests/functional/x86_64/rtw88_bt_guest.py
 new file mode 100644
-index 0000000000..21104746fd
+index 0000000000..0d88c669e2
 --- /dev/null
 +++ b/tests/functional/x86_64/rtw88_bt_guest.py
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,235 @@
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +"""Run as root in an isolated Linux guest with two powered-down radios.
 +
@@ -5045,6 +5100,34 @@ index 0000000000..21104746fd
 +    cmd(s, op, data.ljust(32, bytes(1)).hex())
 +
 +
++for s in (a, b):
++    assert cmd(s, 0x1002)[26] & 0x78 == 0x78
++    assert cmd(s, 0x200F) == b"\x10"
++    cmd(s, 0x2011, "00", 18)
++    for i in range(16):
++        cmd(s, 0x2011, f"01{i:012x}")
++    cmd(s, 0x2011, "00010000118802", 7)
++    cmd(s, 0x2012, "01000000000000")
++    cmd(s, 0x2012, "01000000000000", 18)
++    cmd(s, 0x2011, "00010000118802")
++    cmd(s, 0x2011, "00010000118802", 18)
++    cmd(s, 0x2010)
++    cmd(s, 0x2011, "01010000118802")
++    cmd(s, 0x200B, "00100010000001")
++    cmd(s, 0x200C, "0101")
++    cmd(s, 0x2010, "", 12)
++    assert not reports(s, 0.45)
++    cmd(s, 0x200C, "0000")
++    cmd(s, 0x2011, "00010000118802")
++    cmd(s, 0x200C, "0101")
++    assert reports(s, 0.45) == [0]
++    cmd(s, 0xC03)
++    cmd(s, 0x200B, "00100010000001")
++    cmd(s, 0x200C, "0101")
++    assert not reports(s, 0.45)
++    cmd(s, 0xC03)
++print("LE accept list")
++
 +payload(a, 0x2008, "020106")
 +payload(a, 0x2009, "03094142")
 +cmd(a, 0x200A, "01")
@@ -5100,6 +5183,40 @@ index 0000000000..21104746fd
 +cmd(a, 0xC1A, "04", 18)
 +assert cmd(a, 0xC19) == bytes([3])
 +print(10, "classic scan")
++
++
++def expect_event(s, event):
++    packet = s.recv(1000)
++    assert packet[:2] == bytes([4, event]), packet.hex()
++    assert packet[2] == len(packet) - 3
++    return packet[3:]
++
++
++def classic_peers(s):
++    names = [b"RTW Serial", b"RTW Keyboard", b"RTW Mouse", b"RTW Headphones"]
++    cmd(s, 0x0401, "338b9e0400")
++    peers = [expect_event(s, 2)[1:7] for _ in names]
++    assert expect_event(s, 1) == bytes(1)
++    assert len(set(peers)) == len(names)
++    for addr, name in zip(peers, names):
++        cmd(s, 0x0419, addr.hex() + "01000000")
++        reply = expect_event(s, 7)
++        assert reply[:7] == bytes(1) + addr
++        assert reply[7:].rstrip(b"\x00") == name
++        cmd(s, 0x0405, addr.hex() + "18cc0100000001")
++        link = expect_event(s, 3)
++        assert link[0] == 0 and link[3:9] == addr
++        handle = link[1:3].hex()
++        cmd(s, 0x041B, handle)
++        assert expect_event(s, 11)[:3] == link[:3]
++        cmd(s, 0x0406, handle + "13")
++        assert expect_event(s, 5)[:3] == link[:3]
++        cmd(s, 0x041B, handle, 2)
++
++
++for controller in (a, b):
++    classic_peers(controller)
++print("Classic inquiry and links")
 +
 +
 +def connect(s):
