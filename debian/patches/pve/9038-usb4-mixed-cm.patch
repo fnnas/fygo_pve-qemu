@@ -1,0 +1,80 @@
+Description: Select connection management per host on mixed systems
+Origin: vendor, QEMU v11.0.3_hw/usb4
+X-QEMU-Base-Commit: de80c7a0f46f7e0b1166e7f5f3bdc08574d037a1
+X-QEMU-Commit: 5d1a565cd5915069c9f618854cf3ab76dae600bb
+Forwarded: not-needed
+
+diff --git a/hw/usb4/usb4-acpi.c b/hw/usb4/usb4-acpi.c
+index f356532ded..4cd245911d 100644
+--- a/hw/usb4/usb4-acpi.c
++++ b/hw/usb4/usb4-acpi.c
+@@ -96,20 +96,6 @@ static bool usb4_acpi_host_is_generic(Object *host)
+     return !profile || !*profile || strstr(profile, "usb4-generic");
+ }
+ 
+-bool usb4_acpi_generic_present(void)
+-{
+-    GSList *hosts = usb4_acpi_hosts(), *l;
+-    bool found = false;
+-
+-    for (l = hosts; l; l = l->next) {
+-        if (usb4_acpi_host_is_generic(l->data)) {
+-            found = true;
+-        }
+-    }
+-    g_slist_free(hosts);
+-    return found;
+-}
+-
+ /*
+  * A tb3-alpine-ridge usb4-host with bios-assist=on exists: the platform
+  * keeps PCIe native hot-plug, PME and AER and grants the OS only LTR and
+@@ -338,13 +324,31 @@ static Aml *usb4_acpi_sb_osc(void)
+ 
+ void usb4_acpi_build_sb(Aml *sb_scope)
+ {
+-    bool generic = usb4_acpi_generic_present();
++    GSList *hosts = usb4_acpi_hosts(), *l;
++    bool generic = false, firmware = false;
++
++    for (l = hosts; l; l = l->next) {
++        if (usb4_acpi_host_is_generic(l->data)) {
++            generic = true;
++        } else {
++            firmware = true;
++        }
++    }
++    g_slist_free(hosts);
+ 
+     if (!generic) {
+         return;
+     }
+-    trace_usb4_acpi_sb_osc(generic);
+-    aml_append(sb_scope, usb4_acpi_sb_osc());
++    /*
++     * Native USB4 control applies to the entire platform. Granting it
++     * on a mixed machine makes Linux skip ICM probing even on TB3 NHIs,
++     * leaving their XDomain DMA paths unusable. Without the grant Linux
++     * probes ICM per NHI and falls back to software CM on USB4 hosts.
++     */
++    trace_usb4_acpi_sb_osc(!firmware);
++    if (!firmware) {
++        aml_append(sb_scope, usb4_acpi_sb_osc());
++    }
+     /* USB3 Down adapter <-> xHCI SS port mapping (usb4-usb3.c) */
+     usb4_acpi_build_usb3(sb_scope);
+ }
+diff --git a/hw/usb4/usb4-internal.h b/hw/usb4/usb4-internal.h
+index 4a957e6266..9ce1f530eb 100644
+--- a/hw/usb4/usb4-internal.h
++++ b/hw/usb4/usb4-internal.h
+@@ -649,9 +649,4 @@ bool usb4_icm_parse_boot_acl(const char *list, uint32_t acl[32],
+ /* ACPI (usb4-acpi.c)                                                   */
+ /* ------------------------------------------------------------------ */
+ 
+-/* True if a usb4-host with profile=usb4-generic exists in the machine,
+- * in which case the machine's ACPI builder adds the USB4 _OSC grant
+- * and the _DSD port mapping. */
+-bool usb4_acpi_generic_present(void);
+-
+ #endif /* HW_USB4_INTERNAL_H */
