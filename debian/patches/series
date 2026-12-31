@@ -118,3 +118,4 @@ pve/9035-usb4-display-mode.patch
 pve/9036-usb4-dock-nic.patch
 pve/9037-usb4-reconnect.patch
 pve/9038-usb4-mixed-cm.patch
+pve/9039-usb4-peer-tso.patch

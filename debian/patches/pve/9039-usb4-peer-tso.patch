@@ -1,0 +1,88 @@
+Description: Segment ThunderboltIP TCP packets for Ethernet bridge peers
+Origin: vendor, QEMU v11.0.3_hw/usb4-peer
+X-QEMU-Base-Commit: 5d1a565cd5915069c9f618854cf3ab76dae600bb
+X-QEMU-Commit: f16df0d56f7772a44ddc1ec7d696fb71f0e12464
+Forwarded: not-needed
+
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 3c94198730..ae242b55da 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -13,6 +13,7 @@ system_ss.add(when: 'CONFIG_PCNET_PCI', if_true: files('pcnet-pci.c'))
+ system_ss.add(when: 'CONFIG_PCNET_COMMON', if_true: files('pcnet.c'))
+ system_ss.add(when: 'CONFIG_E1000_PCI', if_true: files('e1000.c', 'e1000x_common.c'))
+ system_ss.add(when: 'CONFIG_E1000E_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
++system_ss.add(when: 'CONFIG_USB4', if_true: files('net_tx_pkt.c'))
+ system_ss.add(when: 'CONFIG_E1000E_PCI_EXPRESS', if_true: files('e1000e.c', 'e1000e_core.c', 'e1000x_common.c'))
+ system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
+ system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('igb.c', 'igbvf.c', 'igb_core.c'))
+diff --git a/hw/usb4/usb4-peer-net.c.inc b/hw/usb4/usb4-peer-net.c.inc
+index cd01ada037..f129917a91 100644
+--- a/hw/usb4/usb4-peer-net.c.inc
++++ b/hw/usb4/usb4-peer-net.c.inc
+@@ -121,6 +121,43 @@ static void tbnet_control(USB4Peer *s, uint8_t pdf, const uint8_t *buf,
+     }
+ }
+ 
++/*
++ * Linux thunderbolt-net sends a whole TSO packet as ThunderboltIP
++ * fragments. A native peer can consume it, but an Ethernet bridge drops
++ * frames larger than its MTU. Use standard Ethernet segments on this
++ * path only. Keep non-TCP jumbo frames intact for jumbo-capable bridges.
++ */
++static void tbnet_send_ethernet(NetClientState *nc, uint8_t *data, size_t len)
++{
++    struct iovec iov = { .iov_base = data, .iov_len = len };
++    struct NetTxPkt *pkt;
++    eth_ip4_hdr_info ip4;
++    eth_ip6_hdr_info ip6;
++    eth_l4_hdr_info l4;
++    bool ipv4, ipv6;
++    size_t l3off, l4off, payload;
++
++    if (len <= ETH_MTU + ETH_HLEN) {
++        qemu_send_packet(nc, data, len);
++        return;
++    }
++    eth_get_protocols(&iov, 1, 0, &ipv4, &ipv6, &l3off, &l4off, &payload,
++                      &ip6, &ip4, &l4);
++    if (l4.proto != ETH_L4_HDR_PROTO_TCP || len <= ETH_MTU + l3off ||
++        payload < l4off + sizeof(l4.hdr.tcp) || payload >= ETH_MTU + l3off) {
++        qemu_send_packet(nc, data, len);
++        return;
++    }
++    net_tx_pkt_init(&pkt, 1);
++    if (net_tx_pkt_add_raw_fragment(pkt, data, len) &&
++        net_tx_pkt_parse(pkt) &&
++        net_tx_pkt_build_vheader(pkt, true, true, ETH_MTU + l3off - payload)) {
++        net_tx_pkt_update_ip_checksums(pkt);
++        net_tx_pkt_send(pkt, nc);
++    }
++    net_tx_pkt_uninit(pkt);
++}
++
+ static void tbnet_transmit(USB4Peer *s, const uint8_t *buf, size_t len)
+ {
+     unsigned size, index, id, count;
+@@ -149,7 +186,7 @@ static void tbnet_transmit(USB4Peer *s, const uint8_t *buf, size_t len)
+     if (++s->next == count) {
+         s->next = 0;
+         if (s->offset >= 14) {
+-            qemu_send_packet(qemu_get_queue(s->nic), s->packet, s->offset);
++            tbnet_send_ethernet(qemu_get_queue(s->nic), s->packet, s->offset);
+         }
+     }
+ }
+diff --git a/hw/usb4/usb4-peer.c b/hw/usb4/usb4-peer.c
+index 8a8bf01bb9..a1572bd716 100644
+--- a/hw/usb4/usb4-peer.c
++++ b/hw/usb4/usb4-peer.c
+@@ -9,6 +9,8 @@
+ #include "hw/core/qdev-properties-system.h"
+ #include "chardev/char-fe.h"
+ #include "net/net.h"
++#include "system/dma.h"
++#include "../net/net_tx_pkt.h"
+ #include "usb4-fabric-int.h"
+ 
+ #define TYPE_USB4_PEER "usb4-peer"
