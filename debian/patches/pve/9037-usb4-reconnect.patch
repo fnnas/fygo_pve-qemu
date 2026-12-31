@@ -1,0 +1,75 @@
+Description: Restore Thunderbolt connections after idle and GPU replug
+Origin: vendor, QEMU v11.0.3_hw/usb4
+X-QEMU-Base-Commit: 9f1a4e8eab97b31bc15e0d2fee0b73a8faa3af97
+X-QEMU-Commit: de80c7a0f46f7e0b1166e7f5f3bdc08574d037a1
+Forwarded: not-needed
+
+diff --git a/hw/usb4/usb4-icm.c b/hw/usb4/usb4-icm.c
+index a934507d75..0b1136057b 100644
+--- a/hw/usb4/usb4-icm.c
++++ b/hw/usb4/usb4-icm.c
+@@ -41,6 +41,7 @@ enum {
+     ICM_CMD_BOOT_ACL = 0x18,
+     ICM_EV_DEVICE_CONNECTED = 0x03,
+     ICM_EV_DEVICE_DISCONNECTED = 0x04,
++    ICM_EV_RTD3_VETO = 0x0a,
+ };
+ 
+ /* NHI mailbox commands, ICM-PROTOCOL.md 2.3 */
+@@ -1040,6 +1041,18 @@ static void icm_driver_ready(USB4ICM *icm)
+                                 icm->cfg.boot_acl_slots);
+     icm_send(icm, USB4_PDF_ICM_RESP, dw, icm_tr(icm) ? ICM_TR_DR_WORDS : 2);
+ 
++    /*
++     * Linux icm_icl_driver_ready() assumes RTD3 support unconditionally.
++     * This NHI cannot wake the guest from runtime D3 on cable insertion.
++     * Request an ICM veto on each bind and resume to keep hotplug working.
++     * icm_icl_rtd3_veto() treats any nonzero reason as a request to stay on.
++     */
++    if (icm->cfg.dialect == USB4_ICM_DIALECT_ICL) {
++        uint32_t veto[] = { icm_header(ICM_EV_RTD3_VETO, 0), 1 };
++
++        icm_send(icm, USB4_PDF_ICM_EVENT, veto, ARRAY_SIZE(veto));
++    }
++
+     /* R8, R12: then announce every attached router, in adapter order. */
+     icm->driver_ready = true;
+     for (unsigned i = 0; i < icm->f->hr->nports; i++) {
+diff --git a/hw/usb4/usb4-tunnel-dsp.c b/hw/usb4/usb4-tunnel-dsp.c
+index d65f2ac733..20bcd114e9 100644
+--- a/hw/usb4/usb4-tunnel-dsp.c
++++ b/hw/usb4/usb4-tunnel-dsp.c
+@@ -137,7 +137,9 @@ static void dsp_realize(PCIDevice *d, Error **errp)
+         PCIResReserve reserve = {
+             .bus = card ? 12 : 8,
+             .io = card ? 4 * KiB : -1,
+-            .mem_non_pref = card ? 64 * MiB : 16 * MiB,
++            /* Linux shares this window across the dock's sibling bridges
++             * on reconnect. Leave room for a 16 MiB aligned GPU BAR. */
++            .mem_non_pref = card ? 256 * MiB : 16 * MiB,
+             .mem_pref_32 = -1,
+             .mem_pref_64 = card ? 2 * GiB : -1,
+         };
+diff --git a/tests/qtest/usb4-icm-icl-test.c b/tests/qtest/usb4-icm-icl-test.c
+index 3d77c572bb..a8a58d4cf9 100644
+--- a/tests/qtest/usb4-icm-icl-test.c
++++ b/tests/qtest/usb4-icm-icl-test.c
+@@ -302,6 +302,7 @@ static uint32_t mailbox(T *t, uint8_t cmd)
+ static void icm_bind(T *t, uint32_t *resp)
+ {
+     uint32_t dr = 0x00000003, v;
++    uint32_t event[BUF_SIZE / sizeof(uint32_t)];
+ 
+     v = qpci_config_readl(t->dev, VS_CAP_22);
+     v = (v & ~0xff000000u) | (0x22u << 24) | 2;
+@@ -315,6 +316,10 @@ static void icm_bind(T *t, uint32_t *resp)
+     icm_cmd(t, &dr, 1);
+     /* ICL3: the Titan Ridge four-word response */
+     g_assert_cmpuint(icm_expect(t, PDF_ICM_RESP, resp), ==, 4);
++    /* Keep an idle domain awake for cable insertion, including after resume. */
++    g_assert_cmpuint(icm_expect(t, PDF_ICM_EVENT, event), ==, 2);
++    g_assert_cmphex(event[0], ==, 0x0100000a);
++    g_assert_cmpuint(event[1], !=, 0);
+ }
+ 
+ /*
