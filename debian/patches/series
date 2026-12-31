@@ -115,3 +115,4 @@ pve/9032-usb4-link-power.patch
 pve/9033-usb4-nhi-identity.patch
 pve/9034-usb4-peer-width-handoff.patch
 pve/9035-usb4-display-mode.patch
+pve/9036-usb4-dock-nic.patch
